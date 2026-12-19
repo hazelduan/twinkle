@@ -90,8 +90,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def load_peft_weights(self, model, adapter_weights: Mapping[str, torch.Tensor], adapter_name: str) -> None:
         from peft.utils import set_peft_model_state_dict
 
-        fsdp_world_size = self.device_mesh.fsdp_world_size if self.device_mesh is not None else 1
-        if fsdp_world_size > 1:
+        if self.device_mesh is not None and self.device_mesh.world_size > 1:
             _load_peft_weights_for_native_fsdp2(model, adapter_weights, adapter_name, self)
         else:
             set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
@@ -202,6 +201,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
+                        if ep_fsdp_mesh_1d.device_type == 'cpu':
+                            experts_mod.set_force_sum_reduction_for_comms(True)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
@@ -259,6 +260,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
+                if ep_fsdp_mesh_1d.size() == 1 and hasattr(model, '_ep_param_groups'):
+                    # Unsharded local experts receive sums. Bind after meta loading replaces Parameters.
+                    for param in model._ep_param_groups['ep']:
+                        if param.requires_grad:
+                            param.register_hook(lambda grad: grad / world_size)
 
             # Capture FSDP2 dtype bookkeeping while adapters are ENABLED (a disable_adapter() first
             # forward would capture _orig_dtype=None); pre-run _lazy_init on the outermost FSDP module.
@@ -276,7 +282,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         return StateDictOptions(
             full_state_dict=True,
             cpu_offload=not for_load,
-            broadcast_from_rank0=for_load and dist.is_available() and dist.is_initialized(),
+            broadcast_from_rank0=for_load and self.ep_fsdp_device_mesh is None and dist.is_available()
+            and dist.is_initialized(),
         )
 
     def needs_wrapped_optimizer_state(self) -> bool:
@@ -308,6 +315,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             optimizer,
             options=self._prepare_optimizer_state_dict_options(for_load=False),
         )
+        if self.ep_fsdp_device_mesh is not None:
+            self._gather_expert_moments(model, optimizer, optim_state)
         if Platform.is_master():
             # DCP requires an entry for every optimizer parameter; Adam leaves unused parameters uninitialized.
             for group in optim_state['param_groups']:
@@ -342,11 +351,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         optim_state = {}
         empty_states = set()
-        if Platform.is_master():
-            optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
+        if Platform.is_master() or self.ep_fsdp_device_mesh is not None:
+            optim_state = torch.load(
+                input_path, map_location='cpu', weights_only=True, mmap=self.ep_fsdp_device_mesh is not None)
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
             if param_state_transform is not None:
                 transform_optimizer_state_tensors(optim_state, param_state_transform)
+            if self.ep_fsdp_device_mesh is not None:
+                self._select_expert_shards(model, optim_state['state'], optimizer=True)
             # The save side writes an empty snapshot for every uninitialized Adam slot; collect
             # them here so the load side can keep those slots lazy.
             empty_states = {name for name, value in optim_state['state'].items() if not value}
@@ -451,13 +463,82 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return None, 1
         return ep_fsdp_mesh['ep'].get_group(), ep_fsdp_mesh['ep'].size()
 
+    def expert_weight_reader(self, model, adapter_name=None):
+        """Reconstruct one EP-partitioned weight at a time for sampler and reference streams."""
+        from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
+        from twinkle.model.state_dict_utils import normalize_adapter_keys
+
+        group, size = self._ep_gather_context()
+        names = {name: name for name in _detect_ep_expert_names(model)} if size > 1 else {}
+        names.update(convert_weight_keys(names, model))
+        if adapter_name:
+            names.update(normalize_adapter_keys(names, adapter_name))
+
+        def read(name, tensor):
+            if name not in names:
+                return tensor
+            return self._gather_ep_state_tensor(names[name], tensor, group, size, cpu=False)
+
+        return read
+
+    def _gather_expert_moments(self, model, optimizer, state_dict):
+        # DCP knows the FSDP placements but not the earlier, independent EP partition.
+        group, size = self._ep_gather_context()
+        parameters = dict(model.named_parameters())
+        names = sorted(_detect_ep_expert_names(model))
+        slots = {}
+        for name in names:
+            state = optimizer.state.get(parameters[name], {})
+            slots[name] = {
+                key: (tuple(value.shape), value.dtype)
+                if torch.is_tensor(value) and value.ndim else value.item() if torch.is_tensor(value) else value
+                for key, value in state.items()
+            }
+        peers = [None] * size
+        dist.all_gather_object(peers, slots, group=group)
+        if any(peer != slots for peer in peers):
+            raise ValueError('Expert optimizer slots differ across EP ranks. Save weights only for this run.')
+        for name in names:
+            for key in sorted(slots[name]):
+                value = optimizer.state[parameters[name]][key]
+                if not torch.is_tensor(value) or value.ndim == 0:
+                    continue
+                if value.shape != parameters[name].shape:
+                    raise ValueError(f'Unsupported expert optimizer state shape for {name}.{key}.')
+                full = self._gather_ep_state_tensor(name, torch_util.to_local_tensor(value), group, size)
+                if Platform.is_master():
+                    state_dict['state'][name][key] = full
+
+    def _select_expert_shards(self, model, state, *, optimizer=False):
+        ep = self.ep_fsdp_device_mesh['ep']
+        rank, size = ep.get_local_rank(), ep.size()
+        parameters = dict(model.named_parameters())
+        for name in _detect_ep_expert_names(model):
+            if name not in state:
+                continue
+            values = state[name] if optimizer else {name: state[name]}
+            dim = _ep_expert_state_dict_gather_dim(name)
+            for key, value in values.items():
+                if not torch.is_tensor(value) or value.ndim == 0:
+                    continue
+                width = parameters[name].shape[dim]
+                if value.size(dim) != width * size:
+                    raise ValueError(f'Expected a complete EP checkpoint for {name}, got {tuple(value.shape)}.')
+                shard = value.narrow(dim, rank * width, width)
+                if optimizer:
+                    values[key] = shard
+                else:
+                    state[name] = shard
+
     @staticmethod
-    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size):
+    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size, *, cpu=True):
         """All-gather one EP-sharded expert tensor back to the full expert dim-0."""
-        tensor = tensor.contiguous().to(Platform.get_local_device())
+        device = 'cpu' if dist.get_backend(ep_group) == 'gloo' else Platform.get_local_device()
+        tensor = tensor.contiguous().to(device)
         gathered = [torch.empty_like(tensor) for _ in range(ep_world_size)]
         dist.all_gather(gathered, tensor, group=ep_group)
-        return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name)).cpu()
+        full = torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name))
+        return full.cpu() if cpu else full
 
     def get_full_state_dict(self, model) -> dict:
         """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
@@ -492,11 +573,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             unwrapped = self.unwrap_model(model)
             device_state = HostEmbedding.load_host_state(unwrapped, state_dict)
             aligned = with_tied_weight_aliases(unwrapped, device_state)
+            if self.ep_fsdp_device_mesh is not None:
+                aligned = dict(aligned)
+                self._select_expert_shards(unwrapped, aligned)
             self._probe_load_precision(model, state_dict, after=False)
             set_model_state_dict(
                 model,
                 aligned,
-                options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True),
+                options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=self.ep_fsdp_device_mesh is None),
             )
             self._probe_load_precision(model, state_dict, after=True)
             return
@@ -804,7 +888,7 @@ def _place_ep_experts_on_local_device(model: nn.Module, ep_fsdp_device_mesh: Opt
     ep_world_size = ep_fsdp_device_mesh['ep'].size()
     if ep_world_size <= 1:
         return
-    local_device = torch.device(Platform.get_local_device())
+    local_device = torch.device('cpu' if ep_fsdp_device_mesh.device_type == 'cpu' else Platform.get_local_device())
     for module in model.modules():
         if not getattr(module, '_ep_patched', False):
             continue

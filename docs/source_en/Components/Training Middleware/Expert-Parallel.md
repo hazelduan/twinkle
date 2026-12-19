@@ -22,8 +22,26 @@ config = ExpertParallelConfig(
     keep_router_logits=True,   # keep router logits in the output
     ignore_shared_experts=False,# skip shared expert computation (e.g. DeepSeek)
     ep_size=None,              # EP degree (used by TransformersModel)
+    expert_compute='auto',     # auto or fsdpturbo
+    token_dispatcher='native', # native or fsdpturbo
 )
 ```
+
+### Optional FSDPTurbo backend
+
+With `strategy='native_fsdp'`, pass `fsdp_config={'expert_parallel': {'ep_size': 2, 'expert_compute': 'fsdpturbo'}}`
+on a four-worker mesh. Install the optional `fsdp_turbo` package on every worker. The tested API is
+`fsdp_turbo.ops.moe.grouped_matmul` at FSDPTurbo revision `57b8b080da4bfa02252d10204cb0880c58eacf71`.
+Twinkle owns the mesh, expert partitions, optimizer and checkpoint. This option replaces the two local
+projections for packed gated experts with weights shaped `[E, 2I, H]` and `[E, H, I]`. The activation comes
+from the model. The optional `token_dispatcher='fsdpturbo'` selects both All-to-All operations independently
+of compute. Routing, token counts and shared experts stay in Twinkle.
+
+Both choices are per model. Missing backends or incompatible meshes fail explicitly. No Turbo dependency is
+required for the defaults. The per-expert module's `_ep_compute_calls` counts completed nonempty Turbo calls,
+including recomputation. The block's `_ep_dispatch_calls` counts completed transport pairs. Enable neither
+option for native models with different routing semantics. Full expert checkpoints must contain every EP
+partition. Restore on the same topology with a checkpoint path readable on all workers.
 
 ## Use with DeviceMesh
 

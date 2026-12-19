@@ -87,10 +87,21 @@ def ep_forward(
     (once per experts instance, as reasons may differ per MoE block).
     """
     if permuted_tokens.numel() == 0:
+        if getattr(experts_mod, '_ep_forward_installed', False):
+            # An empty shard still participates in FSDP reduction and the packed optimizer step.
+            for weight in (experts_mod.gate_up_proj, experts_mod.down_proj):
+                if weight.requires_grad:
+                    permuted_tokens = permuted_tokens + weight[:0].sum().to(permuted_tokens.dtype)
         # Preserve the autograd edge to token_pre_all2all. Returning a new
         # empty tensor can make this rank skip the matching backward
         # all-to-all, causing EP collective order divergence.
         return permuted_tokens
+
+    compute = getattr(experts_mod, '_ep_compute', None)
+    if compute is not None:
+        result = compute.forward(experts_mod, permuted_tokens, num_global_sum_tokens_per_local_expert, experts_per_rank)
+        experts_mod._ep_compute_calls += 1
+        return result
 
     global _PATH_LOGGED, _WARN_LOGGED
     ineligible: list[str] = []

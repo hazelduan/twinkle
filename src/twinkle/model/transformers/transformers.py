@@ -682,6 +682,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 '5.x ships pp_plan as a declaration layer with no training scheduler. Run pp>1 with '
                 '--backend megatron.')
         self._expert_parallel_config = self._fsdp_config.pop('expert_parallel', None)
+        if self._expert_parallel_config:
+            from .moe.expert_parallel import _merge_config
+            cfg = _merge_config(self._expert_parallel_config)
+            if cfg.uses_fsdpturbo:
+                mesh = self.device_mesh
+                ep_size = cfg.ep_size if cfg.ep_size is not None else (mesh.ep_size if mesh is not None else None)
+                if strategy != 'native_fsdp' or mesh is None or not isinstance(ep_size, int) or ep_size <= 1:
+                    raise ValueError('FSDPTurbo experts require native_fsdp, a DeviceMesh and ep_size > 1.')
+                if (mesh.ep_size not in (None, ep_size) or mesh.world_size % ep_size
+                        or mesh.ep_fsdp_size not in (None, mesh.world_size // ep_size)):
+                    raise ValueError('FSDPTurbo ep_size and ep_fsdp_size must match the worker mesh.')
         self._enable_expert_parallel = self._should_enable_expert_parallel(self._expert_parallel_config,
                                                                            self.device_mesh)
         self._expert_parallel_applied = False
@@ -915,12 +926,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._ensure_optimizer_dp_groups()
         model = self.strategy.unwrap_model(self.model)
         ep_fsdp_mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
-        apply_expert_parallel(
+        specs = apply_expert_parallel(
             model,
             self.device_mesh,
             config=self._expert_parallel_config,
             ep_fsdp_device_mesh=ep_fsdp_mesh,
         )
+        if specs:
+            logger.info('Applied expert parallelism to %d blocks with %s', len(specs), self._expert_parallel_config)
         self._expert_parallel_applied = True
 
     def _maybe_apply_router_replay(self):
@@ -3593,12 +3606,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # vLLM base_layer renaming) lives in twinkle.checkpoint_engine.weight_keys.
         model = self.strategy.unwrap_model(self.model)
 
-        def _checkpoint_tensor(tensor):
+        read_expert = (
+            self.strategy.expert_weight_reader(model, adapter_name)
+            if isinstance(self.strategy, NativeFSDPStrategy) else None)
+
+        def _checkpoint_tensor(name, tensor):
             # Stage a (possibly CPU-offloaded) DTensor onto the device before the full_tensor all-gather.
             from torch.distributed.tensor import DTensor
             if isinstance(tensor, DTensor):
                 tensor = tensor.to(Torch.get_device(None), non_blocking=True)
-            return Torch.to_local_tensor(tensor)
+            value = Torch.to_local_tensor(tensor)
+            return read_expert(name, value) if read_expert else value
 
         def _local_tied_names() -> set:
             return _tied_duplicate_names(getattr(self, 'hf_config', None), model)
@@ -3626,7 +3644,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                 for name, tensor in model.state_dict().items():
                                     if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                         continue
-                                    tensor = _checkpoint_tensor(tensor)
+                                    tensor = _checkpoint_tensor(name, tensor)
                                     name = normalize_param_name(name, keep_base_layer=False)
                                     names.append(name)
                                     yield name, tensor
@@ -3647,7 +3665,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             names = []
                             for name, tensor in lora_state_dict.items():
-                                tensor = _checkpoint_tensor(tensor)
+                                tensor = _checkpoint_tensor(name, tensor)
                                 name = normalize_param_name(name, keep_base_layer=True)
                                 names.append(name)
                                 yield name, tensor
@@ -3668,7 +3686,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         for name, tensor in state_dict.items():
                             if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                                 continue
-                            tensor = _checkpoint_tensor(tensor)
+                            tensor = _checkpoint_tensor(name, tensor)
                             name = normalize_param_name(name, keep_base_layer=False)
                             if add_base_layer:
                                 name = add_base_layer_suffix(name, model_keys)
@@ -3693,8 +3711,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if isinstance(model, PeftModel):
             yield from self._local_adapter_merged_generator(model)
             return
+        read_expert = self.strategy.expert_weight_reader(model) if isinstance(self.strategy,
+                                                                              NativeFSDPStrategy) else None
         for name, tensor in self._local_bare_generator(model):
-            yield name, Torch.to_local_tensor(tensor)
+            value = Torch.to_local_tensor(tensor)
+            yield name, read_expert(name, value) if read_expert else value
 
     def _local_bare_generator(self, model):
         """A plain policy's local state in the reference's key space: everything but the tied head.
@@ -3720,6 +3741,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         import torch
         tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
+        read_expert = self.strategy.expert_weight_reader(model) if isinstance(self.strategy,
+                                                                              NativeFSDPStrategy) else None
         with torch.no_grad():
             for name, tensor in model.state_dict().items():
                 if is_lora_key(name) or is_trainable_tokens_key(name) or name in tied:
@@ -3746,7 +3769,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                             # index_copy is dtype-strict: cast the DELTA to the base weight's
                             # dtype+device (as PEFT's merge does); upcasting the base changes the wire dtype.
                             tensor = tensor.index_copy(0, index.to(tensor.device), delta.to(tensor))
-                yield normalize_param_name(name, keep_base_layer=False), Torch.to_local_tensor(tensor)
+                value = Torch.to_local_tensor(tensor)
+                yield normalize_param_name(
+                    name, keep_base_layer=False), read_expert(name, value) if read_expert else value
 
     def _get_local_state_dict(self):
         """Return {name: tensor} of this rank's LIVE local state (EMA receiver and naive sync).

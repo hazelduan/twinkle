@@ -20,6 +20,12 @@ class ExpertParallelConfig:
     keep_router_logits: bool = True
     ignore_shared_experts: bool = False
     ep_size: int | None = None  # consumed by TransformersModel, not used in expert_parallel logic
+    expert_compute: str = 'auto'
+    token_dispatcher: str = 'native'
+
+    @property
+    def uses_fsdpturbo(self) -> bool:
+        return self.expert_compute == 'fsdpturbo' or self.token_dispatcher == 'fsdpturbo'
 
 
 @dataclass
@@ -44,6 +50,8 @@ def apply_expert_parallel(
 ) -> list[ExpertShardingSpec]:
     """Apply expert parallelism to all MoE blocks in the model."""
     cfg = _merge_config(config)
+    if cfg.uses_fsdpturbo and (device_mesh is None or ep_fsdp_device_mesh is None):
+        raise ValueError('FSDPTurbo requires a native FSDP expert mesh with ep_size > 1.')
 
     # EP info comes from the separate ep_fsdp_device_mesh, not from main mesh
     if not cfg.enabled or ep_fsdp_device_mesh is None:
@@ -52,6 +60,8 @@ def apply_expert_parallel(
     # Always query EP via the 1D submesh to avoid relying on Tensor named dims.
     ep_mesh = ep_fsdp_device_mesh['ep']
     ep_world_size = ep_mesh.size()
+    if cfg.uses_fsdpturbo and (ep_world_size <= 1 or cfg.ep_size not in (None, ep_world_size)):
+        raise ValueError('FSDPTurbo ep_size must match the active expert mesh and exceed 1.')
     if ep_world_size <= 1:
         return []
 
@@ -62,10 +72,14 @@ def apply_expert_parallel(
     ep_group = ep_mesh.get_group()
     ep_rank = ep_mesh.get_local_rank()
 
+    blocks = find_moe_blocks_with_names(model)
+    compute = dispatch = None
+    if cfg.uses_fsdpturbo:
+        compute, dispatch = _validate_fsdpturbo(model, blocks, cfg, ep_fsdp_device_mesh)
     specs = []
-    for block_name, block in find_moe_blocks_with_names(model):
+    for block_name, block in blocks:
         spec = shard_experts(block, ep_world_size, ep_rank, cfg)
-        patch_forward(block, ep_group, ep_world_size, cfg, block_name)
+        patch_forward(block, ep_group, ep_world_size, cfg, block_name, compute=compute, dispatch=dispatch)
         specs.append(spec)
 
     return specs
@@ -76,10 +90,60 @@ def _merge_config(config: dict[str, Any] | None) -> ExpertParallelConfig:
     if not config:
         return cfg
     for key, value in config.items():
-        if not hasattr(cfg, key):
+        if key not in ExpertParallelConfig.__dataclass_fields__:
             raise ValueError(f'Unknown expert parallel config: {key}')
         setattr(cfg, key, value)
+    if cfg.expert_compute not in ('auto', 'fsdpturbo'):
+        raise ValueError('expert_compute must be auto or fsdpturbo.')
+    if cfg.token_dispatcher not in ('native', 'fsdpturbo'):
+        raise ValueError('token_dispatcher must be native or fsdpturbo.')
+    if cfg.uses_fsdpturbo and not cfg.enabled:
+        raise ValueError('FSDPTurbo requires expert_parallel.enabled=true.')
     return cfg
+
+
+def _validate_fsdpturbo(model, blocks, cfg, mesh):
+    # Propagate setup failures across both axes before any rank mutates weights.
+    error = None
+    signature = [(cfg.expert_compute, cfg.token_dispatcher)]
+    dispatch = None
+    try:
+        from twinkle.kernel.ops.ep.fsdpturbo import FSDPTurboExpertsGmm
+        matched = {block for _, block in blocks}
+        if not matched or any(getattr(m, 'experts', None) is not None and m not in matched for m in model.modules()):
+            raise ValueError('FSDPTurbo requires supported packed MoE blocks with a router.')
+        if cfg.token_dispatcher == 'fsdpturbo':
+            from .fsdpturbo import dispatch_and_combine as dispatch
+        impl = FSDPTurboExpertsGmm(mesh.device_type) if cfg.expert_compute == 'fsdpturbo' else None
+        for name, block in blocks:
+            if getattr(block, '_ep_patched', False):
+                raise ValueError(f'{name}: expert parallelism was already applied.')
+            if isinstance(block.experts, nn.ModuleList):
+                raise ValueError(f'{name}: FSDPTurbo requires packed experts.')
+            count, top_k = _get_num_experts(block), _get_top_k(block)
+            if count % mesh['ep'].size() or not top_k or not 1 <= top_k <= count:
+                raise ValueError(f'{name}: expert count must divide evenly over EP and top_k must be valid.')
+            if any(w.ndim != 3 or w.size(0) != count for w in (block.experts.gate_up_proj, block.experts.down_proj)):
+                raise ValueError(f'{name}: packed expert count does not match the model.')
+            signature.append(
+                (name, count, top_k, tuple(block.experts.gate_up_proj.shape), tuple(block.experts.down_proj.shape)))
+            if impl is not None:
+                reason = impl.ineligible_reason(block.experts)
+                if reason:
+                    raise ValueError(f'{name}: {reason}')
+    except (ImportError, RuntimeError, ValueError, OSError, KeyError, AttributeError, TypeError) as exc:
+        error = str(exc) or type(exc).__name__
+    for axis in ('ep', 'ep_fsdp'):
+        group = mesh[axis].get_group()
+        if group.size() > 1:
+            peers = [None] * group.size()
+            dist.all_gather_object(peers, (error, signature), group=group)
+            error = next((message for message, _ in peers if message), None)
+            if not error and any(shape != signature for _, shape in peers):
+                error = 'MoE layer layouts differ across ranks.'
+    if error:
+        raise RuntimeError(f'FSDPTurbo expert parallel setup failed: {error}')
+    return impl, dispatch
 
 
 def find_moe_blocks_with_names(model: nn.Module) -> Iterable[tuple[str, nn.Module]]:
@@ -168,6 +232,9 @@ def patch_forward(
     ep_world_size: int,
     cfg: ExpertParallelConfig,
     block_name: str,
+    *,
+    compute=None,
+    dispatch=None,
 ) -> None:
     """Replace the MoE block forward with the EP communication flow:
     preprocess → token_pre_all2all → expert_compute → tokens_post_all2all.
@@ -206,6 +273,11 @@ def patch_forward(
     # Install ep_forward on the experts module so block.experts(...) goes through __call__
     # and FSDP2 manages unshard/reshard automatically.
     if is_tensor_experts:
+        if compute is not None:
+            block.experts._ep_compute = compute
+            block.experts._ep_compute_calls = 0
+        if dispatch is not None:
+            block._ep_dispatch_calls = 0
         _install_ep_forward(block.experts, experts_per_rank)
 
     def forward(hidden_states: torch.Tensor, *args, **kwargs):
@@ -251,51 +323,56 @@ def patch_forward(
             num_global_sum_tokens_per_local_expert,
         ) = preprocess(expert_mask, num_experts, ep_group)
 
-        # 2. token_pre_all2all: permute → all_to_all → sort_chunks
-        (
-            global_permuted_hidden_states,
-            local_input_permutation_mapping,
-            local_assignment_weights,
-            org_hidden_states_shape,
-        ) = token_pre_all2all(
-            hidden_states_2d,
-            expert_mask,
-            routing_weights,
-            num_experts,
-            input_splits,
-            output_splits,
-            num_global_tokens_per_local_expert,
-            ep_group,
-        )
-
-        # 3. expert_compute via nn.Module.__call__ so FSDP2 hooks fire (tensor experts:
-        # block.experts(...); ModuleList: _run_local_experts calls each expert[i](...)).
-        if is_tensor_experts:
-            expert_outputs = block.experts(
-                global_permuted_hidden_states,
-                num_global_sum_tokens_per_local_expert,
-                experts_per_rank,
-            )
+        if dispatch is not None:
+            final_hidden = dispatch(block, hidden_states_2d, selected_experts, routing_weights, input_splits,
+                                    output_splits, num_global_tokens_per_local_expert,
+                                    num_global_sum_tokens_per_local_expert, ep_group)
         else:
-            expert_outputs = _run_local_experts(
-                block,
+            # 2. token_pre_all2all: permute → all_to_all → sort_chunks
+            (
                 global_permuted_hidden_states,
-                num_global_sum_tokens_per_local_expert,
-                experts_per_rank,
+                local_input_permutation_mapping,
+                local_assignment_weights,
+                org_hidden_states_shape,
+            ) = token_pre_all2all(
+                hidden_states_2d,
+                expert_mask,
+                routing_weights,
+                num_experts,
+                input_splits,
+                output_splits,
+                num_global_tokens_per_local_expert,
+                ep_group,
             )
 
-        # 4. tokens_post_all2all: sort_chunks → all_to_all → unpermute (with routing weight)
-        final_hidden = tokens_post_all2all(
-            expert_outputs,
-            local_assignment_weights,
-            num_experts,
-            input_splits,
-            output_splits,
-            num_global_tokens_per_local_expert,
-            local_input_permutation_mapping,
-            org_hidden_states_shape,
-            ep_group,
-        )
+            # 3. expert_compute via nn.Module.__call__ so FSDP2 hooks fire (tensor experts:
+            # block.experts(...); ModuleList: _run_local_experts calls each expert[i](...)).
+            if is_tensor_experts:
+                expert_outputs = block.experts(
+                    global_permuted_hidden_states,
+                    num_global_sum_tokens_per_local_expert,
+                    experts_per_rank,
+                )
+            else:
+                expert_outputs = _run_local_experts(
+                    block,
+                    global_permuted_hidden_states,
+                    num_global_sum_tokens_per_local_expert,
+                    experts_per_rank,
+                )
+
+            # 4. tokens_post_all2all: sort_chunks → all_to_all → unpermute (with routing weight)
+            final_hidden = tokens_post_all2all(
+                expert_outputs,
+                local_assignment_weights,
+                num_experts,
+                input_splits,
+                output_splits,
+                num_global_tokens_per_local_expert,
+                local_input_permutation_mapping,
+                org_hidden_states_shape,
+                ep_group,
+            )
 
         shared_out = _maybe_run_shared_expert(block, hidden_states_2d, cfg)
         if shared_out is not None:
@@ -418,8 +495,10 @@ def _is_moe_experts(experts: Any) -> bool:
 
 
 def _shard_tensor_experts(experts: nn.Module, start: int, end: int) -> None:
-    experts.gate_up_proj = nn.Parameter(experts.gate_up_proj.data[start:end].clone())
-    experts.down_proj = nn.Parameter(experts.down_proj.data[start:end].clone())
+    experts.gate_up_proj = nn.Parameter(
+        experts.gate_up_proj.detach()[start:end].clone(), requires_grad=experts.gate_up_proj.requires_grad)
+    experts.down_proj = nn.Parameter(
+        experts.down_proj.detach()[start:end].clone(), requires_grad=experts.down_proj.requires_grad)
     if hasattr(experts, 'num_experts'):
         experts.num_experts = end - start
 
