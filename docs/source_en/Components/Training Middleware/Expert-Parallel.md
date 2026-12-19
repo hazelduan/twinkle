@@ -24,8 +24,16 @@ config = ExpertParallelConfig(
     ep_size=None,              # EP degree (used by TransformersModel)
     expert_compute='auto',     # auto or fsdpturbo
     token_dispatcher='native', # native or fsdpturbo
+    rank_order='strided',      # strided or contiguous
 )
 ```
+
+With native FSDP, set `fsdp_config['expert_parallel']['rank_order']` to control EP groups. With eight ranks and
+`ep_size=4`, rank 0 joins EP group `[0, 2, 4, 6]` by default. With `'contiguous'`, its EP group is `[0, 1, 2, 3]`
+and its expert FSDP group is `[0, 4]`. This keeps token exchange local when each node owns four consecutive
+ranks. Expert weight sharding then spans nodes. Keep the same layout when resuming a sharded checkpoint.
+When building the mesh directly, pass `ep_rank_order='contiguous'` to `NativeFSDPStrategy`.
+`apply_expert_parallel` uses the supplied mesh as built.
 
 ### Optional FSDPTurbo backend
 

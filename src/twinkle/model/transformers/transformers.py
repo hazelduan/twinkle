@@ -682,6 +682,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 '5.x ships pp_plan as a declaration layer with no training scheduler. Run pp>1 with '
                 '--backend megatron.')
         self._expert_parallel_config = self._fsdp_config.pop('expert_parallel', None)
+        cfg = None
         if self._expert_parallel_config:
             from .moe.expert_parallel import _merge_config
             cfg = _merge_config(self._expert_parallel_config)
@@ -695,6 +696,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     raise ValueError('FSDPTurbo ep_size and ep_fsdp_size must match the worker mesh.')
         self._enable_expert_parallel = self._should_enable_expert_parallel(self._expert_parallel_config,
                                                                            self.device_mesh)
+        if cfg and cfg.rank_order == 'contiguous' and (strategy == 'deepspeed' or not self._enable_expert_parallel):
+            raise ValueError('Contiguous EP ranks require native FSDP with ep_size > 1.')
         self._expert_parallel_applied = False
 
         if strategy == 'deepspeed':
@@ -706,16 +709,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         else:
             use_native_fsdp = self._enable_expert_parallel or strategy == 'native_fsdp'
             if use_native_fsdp:
-                ep_size = (self._expert_parallel_config.get('ep_size') if self._expert_parallel_config else None)
-                if ep_size is None and self.device_mesh is not None:
-                    ep_size = getattr(self.device_mesh, 'ep_size', None)
                 self.strategy = NativeFSDPStrategy(
                     mixed_precision=self.mixed_precision,
                     fsdp_config=self._fsdp_config,
                     device_mesh=self.device_mesh,
                     memory_efficient_init=self._memory_efficient_init,
                     enable_ep=self._enable_expert_parallel,
-                    ep_size=ep_size,
+                    ep_size=cfg.ep_size if cfg else None,
+                    ep_rank_order=cfg.rank_order if cfg else 'strided',
                 )
             else:
                 self.strategy = AccelerateStrategy(

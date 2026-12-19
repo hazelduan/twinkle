@@ -41,7 +41,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                  fsdp_config: Dict[str, Any] = None,
                  memory_efficient_init: bool = False,
                  enable_ep: bool = True,
-                 ep_size: Optional[int] = None):
+                 ep_size: Optional[int] = None,
+                 ep_rank_order: Literal['strided', 'contiguous'] = 'strided'):
         self.device_mesh = device_mesh
         self.mixed_precision = mixed_precision
         self.fsdp_config = fsdp_config or {}
@@ -51,7 +52,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         _check_mp_dtypes(mixed_precision, self._mp_overrides)
         self._memory_efficient_init = memory_efficient_init
         self.enable_ep = enable_ep
-        self.ep_fsdp_device_mesh = self._build_ep_fsdp_device_mesh(ep_size) if enable_ep else None
+        self.ep_fsdp_device_mesh = self._build_ep_fsdp_device_mesh(ep_size, ep_rank_order) if enable_ep else None
         self._rank0_pre_ep_full_state_dict = None
         self._adapter_full_state_dict = None
         self._pre_ep_state_captured = False
@@ -95,7 +96,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         else:
             set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
 
-    def _build_ep_fsdp_device_mesh(self, ep_size: Optional[int] = None) -> Optional[TorchDeviceMesh]:
+    def _build_ep_fsdp_device_mesh(self,
+                                   ep_size: Optional[int] = None,
+                                   rank_order: str = 'strided') -> Optional[TorchDeviceMesh]:
         if self.device_mesh is None:
             return None
         ep_size = ep_size or self.device_mesh.ep_size or 1
@@ -104,8 +107,16 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         import numpy as np
         world_size = self.device_mesh.world_size
         ep_fsdp_size = self.device_mesh.ep_fsdp_size or (world_size // ep_size)
+        ranks = np.arange(world_size)
+        if rank_order == 'contiguous':
+            # EP groups are columns. Materialize the transpose in row-major order for Torch DeviceMesh.
+            ranks = ranks.reshape(ep_fsdp_size, ep_size).T.copy()
+        elif rank_order == 'strided':
+            ranks = ranks.reshape(ep_size, ep_fsdp_size)
+        else:
+            raise ValueError('rank_order must be strided or contiguous.')
         ep_mesh = DeviceMesh(
-            mesh=np.arange(world_size).reshape(ep_size, ep_fsdp_size),
+            mesh=ranks,
             mesh_dim_names=('ep', 'ep_fsdp'),
             device_type=self.device_mesh.device_type,
         )

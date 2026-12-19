@@ -22,6 +22,7 @@ class ExpertParallelConfig:
     ep_size: int | None = None  # consumed by TransformersModel, not used in expert_parallel logic
     expert_compute: str = 'auto'
     token_dispatcher: str = 'native'
+    rank_order: str = 'strided'
 
     @property
     def uses_fsdpturbo(self) -> bool:
@@ -97,6 +98,10 @@ def _merge_config(config: dict[str, Any] | None) -> ExpertParallelConfig:
         raise ValueError('expert_compute must be auto or fsdpturbo.')
     if cfg.token_dispatcher not in ('native', 'fsdpturbo'):
         raise ValueError('token_dispatcher must be native or fsdpturbo.')
+    if cfg.rank_order not in ('strided', 'contiguous'):
+        raise ValueError('rank_order must be strided or contiguous.')
+    if cfg.rank_order == 'contiguous' and not cfg.enabled:
+        raise ValueError('Contiguous ranks require expert_parallel.enabled=true.')
     if cfg.uses_fsdpturbo and not cfg.enabled:
         raise ValueError('FSDPTurbo requires expert_parallel.enabled=true.')
     return cfg

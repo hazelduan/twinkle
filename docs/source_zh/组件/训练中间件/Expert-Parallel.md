@@ -24,8 +24,16 @@ config = ExpertParallelConfig(
     ep_size=None,              # EP 并行度（由 TransformersModel 使用）
     expert_compute='auto',     # auto 或 fsdpturbo
     token_dispatcher='native', # native 或 fsdpturbo
+    rank_order='strided',      # strided 或 contiguous
 )
 ```
+
+使用原生 FSDP 时，可通过 `fsdp_config['expert_parallel']['rank_order']` 配置 EP 分组。
+例如 8 个 rank、`ep_size=4` 时，rank 0 默认所在的 EP 组为 `[0, 2, 4, 6]`。
+设为 `'contiguous'` 后，EP 组为 `[0, 1, 2, 3]`，专家 FSDP 组为 `[0, 4]`。
+当每台机器持有连续的 4 个 rank 时，token 交换留在机内，专家权重跨机分片。恢复分片 checkpoint 时应沿用相同布局。
+直接创建网格时，请向 `NativeFSDPStrategy` 传入 `ep_rank_order='contiguous'`。
+`apply_expert_parallel` 沿用调用方传入的网格。
 
 ### 可选的 FSDPTurbo 后端
 
