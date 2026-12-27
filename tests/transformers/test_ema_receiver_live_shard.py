@@ -112,6 +112,30 @@ def _gate(rank, directory):
                 expected = before2[name] * 0.6 + recv2[name] * 0.4
                 torch.testing.assert_close(p.detach(), expected, rtol=1e-6, atol=1e-7)
             dist.barrier()
+
+            # EP owns an expert range independently of any DTensor placement.
+            from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
+
+            def experts(count, value):
+                module = torch.nn.Module()
+                module._ep_patched = count == 2
+                module.experts = torch.nn.Module()
+                module.experts.gate_up_proj = torch.nn.Parameter(torch.full((count, 4, 2), value))
+                return module
+
+            ep = NativeFSDPStrategy(mesh, ep_size=2)
+            sender = _shell(experts(2, float(rank + 1)))
+            sender.strategy = ep
+            pairs = list(sender._get_local_weight_generator())
+            full = torch.tensor([1., 1., 2., 2.]).view(4, 1, 1).expand(4, 4, 2)
+            torch.testing.assert_close(pairs[0][1], full)
+            for partitioned in (False, True):
+                receiver = _shell(experts(2 if partitioned else 4, 0.))
+                if partitioned:
+                    receiver.strategy = ep
+                _feed(receiver, pairs)
+                expected = full.chunk(2)[rank] if partitioned else full
+                torch.testing.assert_close(receiver.model.experts.gate_up_proj, expected * 0.4)
     finally:
         dist.destroy_process_group()
 

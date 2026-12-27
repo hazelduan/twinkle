@@ -160,6 +160,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if fsdp_mesh is not None:
             ep_enabled = (self.enable_ep and self.ep_fsdp_device_mesh is not None)
 
+            if ep_enabled:
+                for optimizer in optimizers:
+                    if optimizer is not None:
+                        self.validate_ep_optimizer(model, optimizer)
+
             # Drop optimizer references to pre-shard params before fully_shard to reduce peak memory.
             for optimizer in optimizers:
                 if optimizer is not None:
@@ -432,6 +437,25 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 ep_clip_kwargs['ep_fsdp_group'] = self.ep_fsdp_device_mesh['ep_fsdp'].get_group()
         return ep_clip_kwargs
 
+    def validate_ep_optimizer(self, model, optimizer):
+        """Reject factored expert moments before optimizer rebinding changes any parameter groups."""
+        if self.ep_fsdp_device_mesh is None:
+            return
+        from transformers.optimization import Adafactor
+
+        from twinkle.module.optimizer import GaLoreAdafactor
+
+        if not isinstance(optimizer, (torch.optim.Adafactor, Adafactor, GaLoreAdafactor)):
+            return
+        experts = _detect_ep_expert_names(model)
+        # EP may have replaced the original parameters. Use the same names as _rebind_optimizer.
+        if all('param_names' in group for group in optimizer.param_groups):
+            experts.intersection_update(name for group in optimizer.param_groups for name in group['param_names'])
+        for name, param in model.named_parameters():
+            if name in experts and param.requires_grad and param.ndim >= 2:
+                raise ValueError(f'{type(optimizer).__name__} uses factored state for {name} {tuple(param.shape)}. '
+                                 'EP checkpoints require parameter-shaped moments. Use AdamW instead.')
+
     def adjust_optimizer_kwargs(self, optimizer_cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
         """Disable default foreach updates for mixed FSDP DTensors and local EP tensors."""
         if not self.enable_ep or 'foreach' in kwargs:
@@ -509,11 +533,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
     def expert_weight_reader(self, model, adapter_name=None):
         """Reconstruct one EP-partitioned weight at a time for sampler and reference streams."""
+        group, size = self._ep_gather_context()
+        if size == 1:
+            return None
         from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
         from twinkle.model.state_dict_utils import normalize_adapter_keys
 
-        group, size = self._ep_gather_context()
-        names = {name: name for name in _detect_ep_expert_names(model)} if size > 1 else {}
+        names = {name: name for name in _detect_ep_expert_names(model)}
         names.update(convert_weight_keys(names, model))
         if adapter_name:
             names.update(normalize_adapter_keys(names, adapter_name))
@@ -548,31 +574,43 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 if not torch.is_tensor(value) or value.ndim == 0:
                     continue
                 if value.shape != parameters[name].shape:
-                    raise ValueError(f'Unsupported expert optimizer state shape for {name}.{key}.')
+                    raise ValueError(f'Unsupported expert optimizer state {name}.{key}: got {tuple(value.shape)}, '
+                                     f'expected {tuple(parameters[name].shape)}.')
                 full = self._gather_ep_state_tensor(name, torch_util.to_local_tensor(value), group, size)
                 if Platform.is_master():
                     state_dict['state'][name][key] = full
 
-    def _select_expert_shards(self, model, state, *, optimizer=False):
+    def expert_shard_selector(self, model):
+        """Slice the full expert axis before FSDP places checkpoint or EMA tensors."""
+        if self.ep_fsdp_device_mesh is None:
+            return None
         ep = self.ep_fsdp_device_mesh['ep']
         rank, size = ep.get_local_rank(), ep.size()
-        parameters = dict(model.named_parameters())
-        for name in _detect_ep_expert_names(model):
-            if name not in state:
-                continue
-            values = state[name] if optimizer else {name: state[name]}
+        experts = _detect_ep_expert_names(model)
+        shapes = {name: p.shape for name, p in model.named_parameters() if name in experts}
+
+        def select(name, tensor):
+            if name not in shapes:
+                return tensor
             dim = _ep_expert_state_dict_gather_dim(name)
-            for key, value in values.items():
-                if not torch.is_tensor(value) or value.ndim == 0:
-                    continue
-                width = parameters[name].shape[dim]
-                if value.size(dim) != width * size:
-                    raise ValueError(f'Expected a complete EP checkpoint for {name}, got {tuple(value.shape)}.')
-                shard = value.narrow(dim, rank * width, width)
-                if optimizer:
-                    values[key] = shard
-                else:
-                    state[name] = shard
+            expected = list(shapes[name])
+            width = expected[dim]
+            expected[dim] *= size
+            if tensor.shape != tuple(expected):
+                raise ValueError(f'Expected full expert shape {tuple(expected)} for {name}, got {tuple(tensor.shape)}.')
+            return tensor.narrow(dim, rank * width, width)
+
+        return select
+
+    def _select_expert_shards(self, model, state, *, optimizer=False):
+        select = self.expert_shard_selector(model)
+        for name, value in state.items():
+            if optimizer:
+                for key, slot in value.items():
+                    if torch.is_tensor(slot) and slot.ndim:
+                        value[key] = select(name, slot)
+            else:
+                state[name] = select(name, value)
 
     @staticmethod
     def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size, *, cpu=True):

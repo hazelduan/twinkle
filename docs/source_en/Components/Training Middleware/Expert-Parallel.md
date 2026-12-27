@@ -37,19 +37,21 @@ When building the mesh directly, pass `ep_rank_order='contiguous'` to `NativeFSD
 
 ### Optional FSDPTurbo backend
 
-With `strategy='native_fsdp'`, pass `fsdp_config={'expert_parallel': {'ep_size': 2, 'expert_compute': 'fsdpturbo'}}`
-on a four-worker mesh. Install the optional `fsdp_turbo` package on every worker. The tested API is
-`fsdp_turbo.ops.moe.grouped_matmul` at FSDPTurbo revision `57b8b080da4bfa02252d10204cb0880c58eacf71`.
-Twinkle owns the mesh, expert partitions, optimizer and checkpoint. This option replaces the two local
-projections for packed gated experts with weights shaped `[E, 2I, H]` and `[E, H, I]`. The activation comes
-from the model. The optional `token_dispatcher='fsdpturbo'` selects both All-to-All operations independently
-of compute. Routing, token counts and shared experts stay in Twinkle.
+With `strategy='native_fsdp'`, use `fsdp_config={'expert_parallel': {'ep_size': 2, 'expert_compute': 'fsdpturbo'}}`
+on four workers. Install FSDPTurbo on each worker. The adapter uses the public
+`fsdp_turbo.ops.grouped_matmul` API (tested with `07e0326e`) and accepts the older
+`fsdp_turbo.ops.moe` API (`57b8b080`). Device dispatch follows the installed backend.
 
-Both choices are per model. Missing backends or incompatible meshes fail explicitly. No Turbo dependency is
-required for the defaults. The per-expert module's `_ep_compute_calls` counts completed nonempty Turbo calls,
-including recomputation. The block's `_ep_dispatch_calls` counts completed transport pairs. Enable neither
-option for native models with different routing semantics. Full expert checkpoints must contain every EP
-partition. Restore on the same topology with a checkpoint path readable on all workers.
+- `expert_compute='fsdpturbo'` replaces the two local projections for packed gated experts with
+  weights shaped `[E, 2I, H]` and `[E, H, I]`. The model retains its activation.
+- `token_dispatcher='fsdpturbo'` independently selects both All-to-All operations.
+  Twinkle owns routing, token counts, shared experts, the process groups and FSDP.
+
+Both choices are per model. The defaults need no Turbo dependency. Avoid generic EP for models with
+different routing semantics. Full checkpoints must include all experts. Resume with the same topology
+from a path readable by every worker. For trainable experts, use parameter-shaped optimizer moments
+such as AdamW. Factored Adafactor moments cannot be restored by slicing the expert axis.
+Paired EMA receivers select their local experts before placing FSDP shards.
 
 ## Use with DeviceMesh
 

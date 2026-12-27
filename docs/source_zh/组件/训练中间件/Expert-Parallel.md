@@ -38,16 +38,17 @@ config = ExpertParallelConfig(
 ### 可选的 FSDPTurbo 后端
 
 四进程使用 `strategy='native_fsdp'` 和 `fsdp_config={'expert_parallel': {'ep_size': 2, 'expert_compute': 'fsdpturbo'}}`。
-每个 worker 都需要安装可选的 `fsdp_turbo`。验证所用的接口为 FSDPTurbo 提交
-`57b8b080da4bfa02252d10204cb0880c58eacf71` 中的 `fsdp_turbo.ops.moe.grouped_matmul`。
-Twinkle 负责网格、专家分片、优化器和 checkpoint。对权重形状为 `[E, 2I, H]` 和 `[E, H, I]` 的拼接专家，
-该选项将本地两次投影交给 Turbo，沿用模型自身的门控激活。独立设置 `token_dispatcher='fsdpturbo'` 可以
-切换成对的 All-to-All 操作。路由、token 计数和共享专家仍由 Twinkle 负责。
+每个 worker 均需安装 FSDPTurbo。适配器使用公开的 `fsdp_turbo.ops.grouped_matmul` 接口（已测 `07e0326e`），
+兼容旧版 `fsdp_turbo.ops.moe` 接口（`57b8b080`）。具体设备实现由所安装的后端分派。
 
-两个选项均按模型实例生效。缺包或网格不匹配时会明确报错。默认配置不依赖 Turbo。
-专家模块的 `_ep_compute_calls` 统计包含重计算在内的非空 Turbo 调用，MoE 块的 `_ep_dispatch_calls`
-统计已完成的分发与合并。使用不同路由语义的原生模型不适用这些选项。
-完整专家 checkpoint 需要包含全部 EP 分区。恢复时沿用相同拓扑，确保每个 worker 都能读取 checkpoint。
+- `expert_compute='fsdpturbo'` 替换拼接式门控专家的两次本地投影，权重形状为 `[E, 2I, H]` 和 `[E, H, I]`，沿用模型自身的激活函数。
+- `token_dispatcher='fsdpturbo'` 独立切换成对的 All-to-All 操作。
+  Twinkle 负责路由、token 计数、共享专家、进程组和 FSDP。
+
+两个选项均按模型实例生效，默认配置不依赖 Turbo。路由语义不同的模型不适用通用 EP。
+完整 checkpoint 必须包含全部专家，恢复时应使用相同拓扑和所有 worker 都可读的路径。
+可训练专家应使用 AdamW 等矩状态与参数同形的优化器，Adafactor 的分解矩无法按专家轴直接恢复。
+配对 EMA 的接收端先选取本地专家，再按 FSDP 布局分片。
 
 ## 配合 DeviceMesh 使用
 

@@ -343,6 +343,10 @@ class CheckpointEngineMixin:
 
         self._run_in_new_loop(engine.send_weights(weight_generator))
 
+    def _ema_weight_transform(self):
+        """Optional receiver-side partitioning before the regular tensor placement."""
+        return None
+
     @staticmethod
     def blend_ema(target, tensor, alpha: float) -> None:
         """Blend ``tensor`` into the live parameter ``target``: ``target = a*target + (1-a)*tensor``.
@@ -351,6 +355,8 @@ class CheckpointEngineMixin:
         mesh and redistributed to the target's placements; a source sharded like the target is used
         as is. The tensor is staged onto the target's device first.
         """
+        if target.shape != tensor.shape:
+            raise ValueError(f'EMA shape mismatch: expected {tuple(target.shape)}, got {tuple(tensor.shape)}.')
         if hasattr(target, 'to_local'):  # DTensor
             if hasattr(tensor, 'to_local'):
                 recv_local = tensor.to(target.to_local().device).to_local()
@@ -360,9 +366,13 @@ class CheckpointEngineMixin:
                 recv_dt = DTensor.from_local(
                     recv, target.device_mesh, [Replicate()] * len(target.placements), run_check=False)
                 recv_local = recv_dt.redistribute(target.device_mesh, target.placements).to_local()
-            target.to_local().mul_(alpha).add_(recv_local, alpha=1.0 - alpha)
+            target = target.to_local()
+            tensor = recv_local
+            if target.shape != tensor.shape:
+                raise ValueError(f'EMA local shard shape mismatch: {tuple(target.shape)} vs {tuple(tensor.shape)}.')
         else:
-            target.mul_(alpha).add_(tensor.to(target.device), alpha=1.0 - alpha)
+            tensor = tensor.to(target.device)
+        target.mul_(alpha).add_(tensor, alpha=1.0 - alpha)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def prepare_ema_sender(self):
@@ -386,9 +396,12 @@ class CheckpointEngineMixin:
         """
         engine = self._get_or_create_checkpoint_engine()
         local_state = self._get_local_state_dict()
+        transform = self._ema_weight_transform()
 
         async def _receive_and_ema():
             async for name, tensor in engine.receive_weights():
+                if transform is not None:
+                    tensor = transform(name, tensor)
                 self.blend_ema(local_state[name], tensor, alpha)
 
         self._run_in_new_loop(_receive_and_ema())

@@ -330,3 +330,33 @@ def test_distributed_optimizer_load_keeps_rank_zero_broadcast():
         save_options = strategy._prepare_optimizer_state_dict_options(for_load=False)
     assert load_options.broadcast_from_rank0
     assert not save_options.broadcast_from_rank0
+
+
+def test_no_expert_reader_without_ep():
+    strategy = NativeFSDPStrategy(enable_ep=False)
+    assert strategy.expert_weight_reader(torch.nn.Linear(2, 2)) is None
+
+
+def test_ema_shape_mismatch_does_not_modify_target():
+    from twinkle.checkpoint_engine.mixin import CheckpointEngineMixin
+
+    target = torch.ones(4, 16, 8)
+    with pytest.raises(ValueError, match='shape'):
+        CheckpointEngineMixin.blend_ema(target, torch.zeros(8, 16, 8), 0.9)
+    torch.testing.assert_close(target, torch.ones_like(target))
+
+
+def test_ep_rejects_factored_state_only_for_expert_groups():
+    from twinkle.module.optimizer import GaLoreAdafactor
+
+    model = torch.nn.Module()
+    model._ep_patched = True
+    model.experts = torch.nn.Linear(4, 2)
+    model.head = torch.nn.Linear(2, 1)
+    strategy = NativeFSDPStrategy(enable_ep=False)
+    strategy.ep_fsdp_device_mesh = MagicMock()
+    optimizer = GaLoreAdafactor(model.parameters())
+    with pytest.raises(ValueError, match='GaLoreAdafactor.*experts.weight'):
+        strategy.validate_ep_optimizer(model, optimizer)
+    head = GaLoreAdafactor([{'params': [model.head.weight], 'param_names': ['head.weight']}])
+    strategy.validate_ep_optimizer(model, head)

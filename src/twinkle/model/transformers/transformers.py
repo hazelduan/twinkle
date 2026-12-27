@@ -2655,6 +2655,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         muon_config = kwargs.pop('muon_config', None)
         param_groups_spec = kwargs.pop('param_groups_spec', None)
         if isinstance(optimizer_cls, Optimizer):
+            if isinstance(self.strategy, NativeFSDPStrategy) and self._model_wrapped:
+                self.strategy.validate_ep_optimizer(self.model, optimizer_cls)
             optimizer_config.optimizer = optimizer_cls
             return
 
@@ -2689,13 +2691,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             params = create_muon_param_groups(params, muon_config, model=self.strategy.unwrap_model(self.model))
         if hasattr(self.strategy, 'adjust_optimizer_kwargs'):
             kwargs = self.strategy.adjust_optimizer_kwargs(optimizer_cls, kwargs)
-        optimizer_config.optimizer = construct_class(
+        optimizer = construct_class(
             optimizer_cls,
             Optimizer,
             [torch.optim, twinkle.module.optimizer],
             params=params,
             **kwargs,
         )
+        if isinstance(self.strategy, NativeFSDPStrategy) and self._model_wrapped:
+            self.strategy.validate_ep_optimizer(self.model, optimizer)
+        optimizer_config.optimizer = optimizer
 
     def _get_trainable_parameters(self, adapter_name=_default_adapter_name):
         is_default = adapter_name == _default_adapter_name
@@ -3900,11 +3905,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         (``blend_ema``), so the same names and shapes serve every shard layout.
         """
         model = self.strategy.unwrap_model(self.model)
+        read_expert = (
+            self.strategy.expert_weight_reader(model) if isinstance(self.strategy, NativeFSDPStrategy) else None)
         if isinstance(model, PeftModel):
-            yield from self._local_adapter_merged_generator(model)
+            yield from self._local_adapter_merged_generator(model, read_expert)
             return
-        read_expert = self.strategy.expert_weight_reader(model) if isinstance(self.strategy,
-                                                                              NativeFSDPStrategy) else None
         for name, tensor in self._local_bare_generator(model):
             value = Torch.to_local_tensor(tensor)
             yield name, read_expert(name, value) if read_expert else value
@@ -3920,7 +3925,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if name not in tied:
                 yield name, tensor
 
-    def _local_adapter_merged_generator(self, model):
+    def _local_adapter_merged_generator(self, model, read_expert=None):
         """The PEFT policy's local state in the REFERENCE's key space, adapters folded into the base weights.
 
         The bare reference carries canonical names and no adapter tensors, so fold every adapter
@@ -3933,8 +3938,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         import torch
         tied = _tied_duplicate_names(getattr(self, 'hf_config', None), model)
-        read_expert = self.strategy.expert_weight_reader(model) if isinstance(self.strategy,
-                                                                              NativeFSDPStrategy) else None
         with torch.no_grad():
             for name, tensor in model.state_dict().items():
                 if is_lora_key(name) or is_trainable_tokens_key(name) or name in tied:
@@ -3964,6 +3967,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 value = Torch.to_local_tensor(tensor)
                 yield normalize_param_name(
                     name, keep_base_layer=False), read_expert(name, value) if read_expert else value
+
+    def _ema_weight_transform(self):
+        if isinstance(self.strategy, NativeFSDPStrategy):
+            return self.strategy.expert_shard_selector(self.strategy.unwrap_model(self.model))
+        return None
 
     def _get_local_state_dict(self):
         """Return {name: tensor} of this rank's LIVE local state (EMA receiver and naive sync).
