@@ -280,9 +280,6 @@ def patch_forward(
     if is_tensor_experts:
         if compute is not None:
             block.experts._ep_compute = compute
-            block.experts._ep_compute_calls = 0
-        if dispatch is not None:
-            block._ep_dispatch_calls = 0
         _install_ep_forward(block.experts, experts_per_rank)
 
     def forward(hidden_states: torch.Tensor, *args, **kwargs):

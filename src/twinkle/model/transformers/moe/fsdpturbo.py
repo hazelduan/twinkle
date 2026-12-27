@@ -14,6 +14,4 @@ def dispatch_and_combine(block, hidden, selected, weights, input_splits, output_
     splits = (torch.tensor(input_splits), torch.tensor(output_splits))
     tokens, inverse = alltoall_dispatch(group, hidden, selected.to(dtype), indices, splits, fused)
     output = block.experts(tokens, local_counts, local)
-    combined = alltoall_combine(group, output, weights, inverse, splits, fused)
-    block._ep_dispatch_calls += 1
-    return combined
+    return alltoall_combine(group, output, weights, inverse, splits, fused)

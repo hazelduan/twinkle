@@ -14,13 +14,22 @@ class FSDPTurboExpertsGmm(EpExpertsGmm):
     name = 'fsdpturbo'
 
     def __init__(self, device_type: str):
-        from fsdp_turbo.ops import get_op
-        from fsdp_turbo.ops.moe import grouped_matmul
-
         if device_type not in ('cpu', 'npu', 'cuda'):
             raise ValueError(f'Unsupported FSDPTurbo device: {device_type}')
-        if device_type != 'cpu' and get_op('grouped_matmul', device_type) is get_op('grouped_matmul', 'cpu'):
-            raise RuntimeError(f'FSDPTurbo has no grouped_matmul implementation for {device_type}.')
+        try:
+            from fsdp_turbo.ops.grouped_matmul import grouped_matmul
+        except ModuleNotFoundError as exc:
+            if exc.name != 'fsdp_turbo.ops.grouped_matmul':
+                raise
+            # Legacy releases select the implementation by device instead of input tensor.
+            from fsdp_turbo.ops import get_op
+            from fsdp_turbo.ops.moe import grouped_matmul
+            if device_type == 'cpu':
+                from functools import partial
+                grouped_matmul = partial(grouped_matmul, use_eager=True)
+            elif get_op('grouped_matmul', device_type) is get_op('grouped_matmul', 'cpu'):
+                raise RuntimeError(f'FSDPTurbo has no grouped_matmul implementation for {device_type}.')
+
         self.device_type = device_type
         self.grouped_matmul = grouped_matmul
 
@@ -48,12 +57,11 @@ class FSDPTurboExpertsGmm(EpExpertsGmm):
         if num_global_sum_tokens_per_local_expert.numel() != experts_per_rank or gate_up.size(0) != experts_per_rank:
             raise ValueError('FSDPTurbo expert count does not match the local shard.')
         counts = num_global_sum_tokens_per_local_expert.to(device=permuted_tokens.device, dtype=torch.int64)
-        eager = self.device_type == 'cpu'
-        projected = self.grouped_matmul(permuted_tokens.to(gate_up.dtype), counts, gate_up, use_eager=eager)
+        projected = self.grouped_matmul(permuted_tokens.to(gate_up.dtype), counts, gate_up)
         apply_gate = getattr(experts_mod, '_apply_gate', None)
         if apply_gate is None:
             gate, up = projected.chunk(2, -1)
             activated = experts_mod.act_fn(gate) * up
         else:
             activated = apply_gate(projected)
-        return self.grouped_matmul(activated, counts, down, use_eager=eager).to(permuted_tokens.dtype)
+        return self.grouped_matmul(activated, counts, down).to(permuted_tokens.dtype)

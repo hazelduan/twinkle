@@ -4,6 +4,7 @@ import builtins
 import copy
 import importlib.util
 import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -65,8 +66,6 @@ def test_missing_backend_is_explicit(monkeypatch):
 
 
 def test_setup_error_without_message_is_propagated():
-    from unittest.mock import MagicMock, patch
-
     from twinkle.model.transformers.moe.expert_parallel import _validate_fsdpturbo
 
     model = nn.Module()
@@ -98,11 +97,15 @@ def test_packed_gradients_and_instance_isolation(frozen, custom_gate):
         m._apply_gate = lambda h: h[:, :8].tanh() * h[:, 8:]
     ref = copy.deepcopy(m)
     m._ep_compute = FSDPTurboExpertsGmm('cpu')
-    m._ep_compute_calls = 0
     counts = torch.tensor([3, 0, 2, 1])
     x = torch.randn(6, 8, requires_grad=True)
     y = x.detach().clone().requires_grad_()
-    actual = ep_forward(m, x, counts, 4)
+    with patch.object(m._ep_compute, 'grouped_matmul', wraps=m._ep_compute.grouped_matmul) as gmm:
+        actual = ep_forward(m, x, counts, 4)
+        assert gmm.call_count == 2
+        empty = x[:0]
+        assert ep_forward(m, empty, counts * 0, 4) is empty
+        assert gmm.call_count == 2
     chunks = []
     for i, t in enumerate(y.split(counts.tolist())):
         gate, up = torch.nn.functional.linear(t, ref.gate_up_proj[i]).chunk(2, -1)
@@ -116,6 +119,64 @@ def test_packed_gradients_and_instance_isolation(frozen, custom_gate):
     for a, b in zip(m.parameters(), ref.parameters()):
         torch.testing.assert_close(a.grad, b.grad)
     assert not hasattr(ref, '_ep_compute')
-    empty = x[:0]
-    assert ep_forward(m, empty, counts * 0, 4) is empty
-    assert m._ep_compute_calls == 1
+
+
+def _check_dispatch(rank, rendezvous):
+    import torch.distributed as dist
+    from datetime import timedelta
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from twinkle import DeviceMesh
+    from twinkle.model.transformers.moe import apply_expert_parallel, fsdpturbo
+
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        mesh = DeviceMesh.from_sizes(world_size=2, dp_size=2, device_type='cpu')
+        ep_mesh = init_device_mesh('cpu', (2, 1), mesh_dim_names=('ep', 'ep_fsdp'))
+        for compute in ('auto', 'fsdpturbo'):
+            for dispatcher in ('native', 'fsdpturbo'):
+                torch.manual_seed(42)
+                block = nn.Module()
+                block.experts = PackedExperts()
+                block.gate = nn.Linear(8, 4, bias=False)
+                block.gate.weight = nn.Parameter(torch.eye(4, 8))
+                block.top_k = 2
+                ref = copy.deepcopy(block)
+                config = dict(ep_size=2, expert_compute=compute, token_dispatcher=dispatcher)
+                apply_expert_parallel(block, mesh, config, ep_mesh)
+                assert hasattr(block.experts, '_ep_compute') == (compute == 'fsdpturbo')
+                for empty in (False, True):
+                    block.zero_grad()
+                    ref.zero_grad()
+                    x = torch.randn(3 - rank, 8)
+                    x[:, :4] = torch.tensor([2., 1., 0., -1.])
+                    if not empty and rank:
+                        x[0, :4] = torch.tensor([0., 1., 3., 2.])
+                    x.requires_grad_()
+                    y = x.detach().clone().requires_grad_()
+                    with patch.object(fsdpturbo, 'alltoall_dispatch', wraps=fsdpturbo.alltoall_dispatch) as dispatch, \
+                            patch.object(fsdpturbo, 'alltoall_combine', wraps=fsdpturbo.alltoall_combine) as combine:
+                        actual = block(x)
+                    assert dispatch.call_count == combine.call_count == int(dispatcher == 'fsdpturbo')
+                    logits, ids = ref.gate(y).topk(2, dim=-1)
+                    weights = logits.softmax(-1)
+                    gate, up = torch.einsum('th,eih->tei', y, ref.experts.gate_up_proj).chunk(2, -1)
+                    dense = torch.einsum('tei,ehi->teh', nn.functional.silu(gate) * up, ref.experts.down_proj)
+                    chosen = dense[torch.arange(y.size(0))[:, None], ids]
+                    expected = (weights.unsqueeze(-1) * chosen).sum(1)
+                    actual.sum().backward()
+                    expected.sum().backward()
+                    torch.testing.assert_close(actual, expected)
+                    torch.testing.assert_close(x.grad, y.grad)
+                    torch.testing.assert_close(block.gate.weight.grad, ref.gate.weight.grad)
+                    for local, full in zip(block.experts.parameters(), ref.experts.parameters()):
+                        dist.all_reduce(full.grad)
+                        torch.testing.assert_close(local.grad, full.grad.chunk(2)[rank])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(importlib.util.find_spec('fsdp_turbo') is None, reason='requires real FSDPTurbo')
+def test_expert_dispatch_and_combine(tmp_path):
+    torch.multiprocessing.spawn(_check_dispatch, args=((tmp_path / 'ep').as_uri(),), nprocs=2)
