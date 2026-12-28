@@ -43,6 +43,59 @@ def _lora_model():
     return model, layer
 
 
+@pytest.mark.parametrize("tuner", ["full", "lora"])
+def test_two_rollout_updates_publish_the_current_policy(monkeypatch, tuner):
+    """A second rollout must see the optimizer's new weights and the same checkpoint keys."""
+    if tuner == "lora":
+        model, layer = _lora_model()
+        trainable = layer.lora_B["default"].weight
+    else:
+        model = torch.nn.Sequential()
+        model.add_module("linear", torch.nn.Linear(2, 2, bias=False))
+        trainable = model.linear.weight
+    wrapper = _wrapper(model)
+    if tuner == "full":
+        wrapper._get_default_group = lambda: None
+    # Attention projections are replicated across an expert group.
+    if tuner == "lora":
+        monkeypatch.setattr(wrapper.strategy, "expert_weight_reader",
+                            lambda *args: pytest.fail("attention-only update scanned frozen experts"))
+    monkeypatch.setattr(wrapper.strategy, "_ep_gather_context", lambda: ("ep", 2))
+    with patch.object(wrapper.strategy, "_gather_ep_state_tensor", side_effect=AssertionError("dense EP gather")):
+        for step in (1, 2):
+            with torch.no_grad():
+                trainable.fill_(step)
+            stream = TransformersModel._get_weight_generator(
+                wrapper, base_sync_done=True, merge_and_sync=False, model_keys=["linear.weight"])
+            published = dict(stream)
+            if tuner == "lora":
+                assert set(published) == {"linear.lora_A.weight", "linear.lora_B.weight"}
+                updated = published["linear.lora_B.weight"]
+                assert not layer.merged and not layer.base_layer.weight.count_nonzero()
+            else:
+                assert set(published) == {"linear.weight"}
+                updated = published["linear.weight"]
+            assert not updated.requires_grad
+            torch.testing.assert_close(updated, torch.full_like(updated, step))
+
+
+def test_expert_lora_publication_still_uses_ep_reader(monkeypatch):
+    model, _ = _lora_model()
+    module = model.base_model.model
+    module.add_module("experts", module._modules.pop("linear"))
+    wrapper = _wrapper(model)
+    seen = []
+
+    def read(name, tensor):
+        seen.append(name)
+        return tensor
+
+    monkeypatch.setattr(wrapper.strategy, "expert_weight_reader", lambda *args: read)
+    exported = dict(TransformersModel._get_weight_generator(wrapper, base_sync_done=True))
+    assert len(exported) == len(seen) == 2
+    assert all(".experts." in key for key in seen)
+
+
 @pytest.mark.parametrize("close_early", [False, True])
 def test_lending_export_preserves_merge_until_reclaim(close_early):
     model, layer = _lora_model()
@@ -58,7 +111,7 @@ def test_lending_export_preserves_merge_until_reclaim(close_early):
         weights = TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)
         name, tensor = next(weights)
         assert name == "linear.weight"
-        torch.testing.assert_close(tensor, torch.full((2, 2), 2.0))
+        torch.testing.assert_close(tensor, torch.full((2, 2), 2.0, device=tensor.device))
         if close_early:
             weights.close()
         else:
@@ -104,7 +157,7 @@ def test_ordinary_export_still_unmerges_when_finished(close_early):
     wrapper = _wrapper(model)
     weights = TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)
     _, tensor = next(weights)
-    torch.testing.assert_close(tensor, torch.full((2, 2), 2.0))
+    torch.testing.assert_close(tensor, torch.full((2, 2), 2.0, device=tensor.device))
     assert layer.merged
     if close_early:
         weights.close()
@@ -148,7 +201,7 @@ def test_merged_publication_publishes_the_merge_and_unmerges_within_bf16(use_dor
                 TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)}
 
     assert set(published) == {"0.weight"}
-    assert torch.equal(published["0.weight"], expected)
+    assert torch.equal(published["0.weight"], expected.to(published["0.weight"].device))
     assert not layer.merged
     _assert_frozen_parameters_close(model, frozen)
     assert not torch.equal(frozen["base_model.model.0.base_layer.weight"], expected), "adapter delta must be nonzero"

@@ -53,6 +53,12 @@ from a path readable by every worker. For trainable experts, use parameter-shape
 such as AdamW. Factored Adafactor moments cannot be restored by slicing the expert axis.
 Paired EMA receivers select their local experts before placing FSDP shards.
 
+In SFT and RL, the training model can update the full network or PEFT LoRA adapters on attention
+projections such as `q_proj` and `v_proj`. Apply the expert configuration to the policy or student.
+Give the teacher, reference, critic and reward models their own layouts. When the sampler has the
+frozen base and supports LoRA, send the updated adapters on each rollout. When publishing full
+weights, include the complete expert axis before converting to the sampler's checkpoint format.
+
 ## Use with DeviceMesh
 
 Setting `ep_size` in `DeviceMesh.from_sizes()` activates EP. The framework calls `apply_expert_parallel()` automatically at model initialization.

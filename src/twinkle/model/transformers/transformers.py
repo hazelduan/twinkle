@@ -3773,9 +3773,26 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # vLLM base_layer renaming) lives in twinkle.checkpoint_engine.weight_keys.
         model = self.strategy.unwrap_model(self.model)
 
-        read_expert = (
-            self.strategy.expert_weight_reader(model, adapter_name)
-            if isinstance(self.strategy, NativeFSDPStrategy) else None)
+        lora_only = bool(adapter_name) and base_sync_done and not merge_and_sync
+        published = None
+        if lora_only:
+            # The read scope is what this publication reads, not a name guess: peft filters the
+            # state dict it is handed and returns those entries, so handing it the live parameters
+            # makes the published entries the parameter objects themselves. They are read after
+            # params_for_read gathered them, so this one call serves both the scope and the export.
+            from peft.utils import get_peft_model_state_dict
+            published = get_peft_model_state_dict(
+                model, state_dict=model.state_dict(keep_vars=True), adapter_name=adapter_name)
+            if not published:
+                raise ValueError(f'peft returned no adapter state for {adapter_name!r}; a LoRA-only weight sync '
+                                 'would publish nothing.')
+
+        # The EP strategy only partitions parameters under the experts subtree. Attention-only
+        # PEFT updates need neither a packed checkpoint conversion nor a scan of the frozen experts.
+        read_expert = None
+        if isinstance(self.strategy, NativeFSDPStrategy) and (not lora_only or any('experts' in name.split('.')
+                                                                                   for name in published)):
+            read_expert = self.strategy.expert_weight_reader(model, adapter_name)
 
         def _checkpoint_tensor(name, tensor):
             # Stage a (possibly CPU-offloaded) DTensor or host tensor onto the device before the
@@ -3794,19 +3811,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         # ZeRO-3 shards would read empty: params_for_read gathers what the publication reads.
         # Pass the PREPARED model (the strategy resolves the engine by walking .module).
-        lora_only = bool(adapter_name) and base_sync_done and not merge_and_sync
-        published = None
         if lora_only:
-            # The read scope is what this publication reads, not a name guess: peft filters the
-            # state dict it is handed and returns those entries, so handing it the live parameters
-            # makes the published entries the parameter objects themselves. They are read after
-            # params_for_read gathered them, so this one call serves both the scope and the export.
-            from peft.utils import get_peft_model_state_dict
-            published = get_peft_model_state_dict(
-                model, state_dict=model.state_dict(keep_vars=True), adapter_name=adapter_name)
-            if not published:
-                raise ValueError(f'peft returned no adapter state for {adapter_name!r}; a LoRA-only weight sync '
-                                 'would publish nothing.')
             live = {id(param): param for _, param in model.named_parameters()}
             read_params = list({id(value): live[id(value)]
                                 for value in published.values() if id(value) in live}.values())

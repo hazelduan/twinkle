@@ -50,6 +50,11 @@ config = ExpertParallelConfig(
 可训练专家应使用 AdamW 等矩状态与参数同形的优化器，Adafactor 的分解矩无法按专家轴直接恢复。
 配对 EMA 的接收端先选取本地专家，再按 FSDP 布局分片。
 
+SFT 和 RL 的训练模型可以更新全部参数，也可以只更新 `q_proj`、`v_proj` 等注意力投影上的 PEFT LoRA 适配器。
+请将专家并行配置应用到策略模型或学生模型，分别为教师、参考、价值和奖励模型设置并行布局。
+如果采样器已加载冻结的基座并支持 LoRA，每轮采样前只需同步更新后的适配器。
+全参同步需要先还原完整的专家维度，再转换为采样器使用的权重格式。
+
 ## 配合 DeviceMesh 使用
 
 在 `DeviceMesh.from_sizes()` 中设置 `ep_size` 即可激活 EP。框架会在模型初始化时自动调用 `apply_expert_parallel()`。
