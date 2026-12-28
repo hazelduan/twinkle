@@ -536,11 +536,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         group, size = self._ep_gather_context()
         if size == 1:
             return None
-        from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
         from twinkle.model.state_dict_utils import normalize_adapter_keys
 
         names = {name: name for name in _detect_ep_expert_names(model)}
-        names.update(convert_weight_keys(names, model))
         if adapter_name:
             names.update(normalize_adapter_keys(names, adapter_name))
 
@@ -550,6 +548,22 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return self._gather_ep_state_tensor(names[name], tensor, group, size, cpu=False)
 
         return read
+
+    @staticmethod
+    def expert_publication_chunks(model, state_dict):
+        """Keep a block's packed experts together, with at most one block gathered at a time."""
+        expert_names = _detect_ep_expert_names(model)
+        dense, blocks = {}, {}
+        for name in sorted(state_dict):
+            if name in expert_names:
+                block = name.rpartition('experts.')[0]
+                blocks.setdefault(block, {})[name] = state_dict[name]
+            else:
+                dense[name] = state_dict[name]
+        if dense:
+            yield dense, False
+        for block in blocks.values():
+            yield block, True
 
     def _gather_expert_moments(self, model, optimizer, state_dict):
         # DCP knows the FSDP placements but not the earlier, independent EP partition.

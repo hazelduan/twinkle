@@ -3819,14 +3819,28 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         def weight_generator():
             _tied_duplicates = _local_tied_names()
 
+            def _checkpoint_items(state_dict):
+                if read_expert is None:
+                    for name, tensor in convert_weight_keys(state_dict, model).items():
+                        yield name, tensor, False
+                    return
+                # HF reverse conversion can split one packed parameter into many expert
+                # keys. Recover the global expert axis before splitting or renaming it.
+                for chunk, is_expert in self.strategy.expert_publication_chunks(model, state_dict):
+                    if is_expert:
+                        chunk = {name: _checkpoint_tensor(name, tensor) for name, tensor in chunk.items()}
+                    for name, tensor in convert_weight_keys(chunk, model).items():
+                        yield name, tensor, is_expert
+
             def _publish(state_dict):
                 # The one key-shaping exit for every full-model publication: runtime names go back to
                 # checkpoint keys, adapter and duplicate tied tensors are dropped, PEFT segments stripped.
                 names = []
-                for name, tensor in convert_weight_keys(state_dict, model).items():
+                for name, tensor, gathered in _checkpoint_items(state_dict):
                     if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                         continue
-                    tensor = _checkpoint_tensor(name, tensor)
+                    if not gathered:
+                        tensor = _checkpoint_tensor(name, tensor)
                     name = normalize_param_name(name, keep_base_layer=False)
                     if not merge_and_sync:
                         # With enable_lora, name the frozen original of a LoRA-wrapped module the
