@@ -63,6 +63,7 @@ from twinkle.utils.storage import is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
                                               filter_from_config_kwargs, revert_weight_chunks, unwrap_tokenizer)
+from twinkle.utils.utils import has_signature_parameter
 
 logger = get_logger()
 
@@ -173,6 +174,27 @@ def _prepare_sampling_replay(
         allow_packed_masks=allow_packed_masks,
     )
     return loss_mask, masked_labels, metadata
+
+
+def _supervised_columns(model, inputs, labels):
+    """Select the union of labelled positions across the micro-batch. Templates already shifted the labels."""
+    base = model
+    if isinstance(model, PeftModel):
+        if model.active_peft_config.is_prompt_learning:
+            raise ValueError('Selective cross entropy does not support virtual prompt tokens.')
+        base = model.get_base_model()
+    if not has_signature_parameter(type(base).forward, 'logits_to_keep'):
+        raise ValueError('Selective cross entropy requires a model that accepts tensor logits_to_keep.')
+    if labels.ndim != 2 or labels.size(1) == 0:
+        raise ValueError('Selective cross entropy requires nonempty [batch, sequence] labels.')
+    tokens = inputs.get('input_ids')
+    if tokens is None:
+        tokens = inputs.get('inputs_embeds')
+    if tokens is None or tokens.shape[:2] != labels.shape:
+        raise ValueError('Selective cross entropy requires labels aligned with the input sequence.')
+    columns = labels.ne(-100).any(dim=0).nonzero(as_tuple=True)[0]
+    # Keep the original sharded head in the graph even if this rank has no supervised tokens.
+    return columns if columns.numel() else columns.new_zeros(1)
 
 
 def _post_head_logits_transform(model):
@@ -1356,6 +1378,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         processor: InputProcessor = optimizer_config.processor
         loss_instance = optimizer_config.get_loss(loss_key)
         enable_sampling_replay = getattr(loss_instance, 'enable_sampling_replay', False)
+        select_columns = (
+            kwargs.pop('_loss_only', False) and not return_logits and not output_fields
+            and getattr(loss_instance, 'use_logits_to_keep', False))
+        if select_columns:
+            if (task != 'causal_lm' or self.sp_strategy is not None or enable_sampling_replay
+                    or (self.device_mesh is not None and self.device_mesh.cp_world_size > 1)):
+                raise ValueError(
+                    'Selective cross entropy requires causal LM training without SP, CP or sampling replay.')
+            rows = inputs if isinstance(inputs, list) else [inputs]
+            if any('logits_to_keep' in row for row in rows):
+                raise ValueError('Selective cross entropy owns logits_to_keep. Remove it from the model inputs.')
         if enable_sampling_replay:
             if sampling_masks is None:
                 raise ValueError('sampling_masks are required when sampling replay is enabled')
@@ -1388,6 +1421,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 allow_packed_masks=(processor.padding_free
                                     or processor._is_packed_position_ids(inputs.get('position_ids'))),
             )
+        # Per-forward task patches probe attributes DDP-wrapped models do not forward -- resolve on
+        # the unwrapped module; hooks registered there still fire through the wrapper's forward.
+        unwrapped_model = self.strategy.unwrap_model(self.model)
+        columns = None
+        if select_columns and labels is not None:
+            columns = _supervised_columns(unwrapped_model, inputs, labels)
         optimizer_config.accumulate_metrics(True)
 
         # Routing replay: the driver passes the MODE scalar; the model layer owns the mode->action
@@ -1406,9 +1445,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             manual_cleanup=router_replay_manual_cleanup,
             replay_mask=replay_mask)
 
-        # Per-forward task patches probe attributes DDP-wrapped models do not forward -- resolve on
-        # the unwrapped module; hooks registered there still fire through the wrapper's forward.
-        unwrapped_model = self.strategy.unwrap_model(self.model)
+        model_inputs = inputs if columns is None else dict(inputs, logits_to_keep=columns)
         # The per-group multimodal pre-forward hook fires on every group's forward; the context tells
         # it which group this call selected (otherwise it falls back to the default group's template).
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
@@ -1420,16 +1457,19 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                 # Without gradient checkpointing use_cache stays True, and Transformers skips
                 # detecting padding-free packed sequences whenever a KV cache exists.
-                outputs = self._forward_with_task_readout(unwrapped_model, task, inputs, adapter_name)
+                outputs = self._forward_with_task_readout(unwrapped_model, task, model_inputs, adapter_name)
 
         recorded_routing = rr.finish()
 
         self._restore_loss_inputs(inputs, labels, loss_scale, channel, completion_mask)
         if sequence_layout is not None:
             inputs['_sequence_layout'] = sequence_layout
+        score_labels = labels if columns is None else labels.index_select(1, columns)
+        if columns is not None and outputs['logits'].shape[:-1] != score_labels.shape:
+            raise ValueError('Model did not return the requested logits_to_keep positions.')
         outputs = self._postprocess_forward_outputs(
             outputs,
-            labels=labels,
+            labels=score_labels,
             task=task,
             temperature=temperature,
             sampling_masks=sampling_masks,
@@ -1438,6 +1478,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
             output_fields=output_fields,
         )
+        if columns is not None:
+            # Restore token alignment before unpacking, applying loss_scale and normalizing the global loss.
+            logps = outputs['logps']
+            outputs['logps'] = logps.new_zeros(labels.shape).index_copy_(1, columns, logps)
         return self._finalize_forward_outputs(
             inputs,
             outputs,
@@ -2002,6 +2046,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 inputs=inputs,
                 loss_key=loss_key,
                 router_replay_manual_cleanup=True,
+                _loss_only=defer_scalar,
                 **kwargs,
             )
             previous_normalizer = optimizer_config.train_status.num_tokens

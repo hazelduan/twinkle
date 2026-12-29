@@ -25,3 +25,16 @@ forward 默认只产出 `outputs['logps']`（目标 token 的 log 概率，不�
 `labels == ignore_index` 的位置不计入分母。`inputs['loss_scale']` 存在时（与 `labels` 对齐的逐 token 权重，见 [损失缩放](../损失缩放/LossScale.md)）乘到逐 token 损失上，元素数不符报错。`ChannelLoss` 在此基础上额外按 `inputs['channel']` 输出分组的 `[loss_sum, token_count]`，目标不变。
 
 > 模型默认挂的就是 `CrossEntropyLoss(reduction='sum')`：梯度累积时按全局 token 数归一化，各 microbatch 的 token 数不同也不改变结果。大词表模型显存吃紧时用 `ChunkedCrossEntropyLoss`（沿 token 维分块）或 `LigerFusedLinearCrossEntropyLoss`（融合 lm_head）。
+
+## 只投影受监督的位置
+
+长提示、短回答的 HF 因果语言模型训练可以使用模型原生的 `logits_to_keep`。该参数必须支持任意位置张量。
+
+```python
+model.set_loss('SelectiveCrossEntropyLoss', reduction='sum')
+model.forward_backward(inputs=batch, task='causal_lm', return_outputs=False)
+```
+
+微批中只要有一个样本在某列有有效标签，输出层就会投影这一列。Twinkle 将目标 token 的对数概率还原到输入布局，再沿用原有的掩码、token 权重、DFT 和归一化逻辑。某个 rank 的标签全被忽略时，仍会投影一个权重为零的位置，让分片输出层参与反向传播。打分、显式请求输出及跨多次调用的反向传播事务仍使用完整序列。
+
+标签需要与输入对齐，并设置 `ignore_index=-100`、`label_smoothing=0`。该路径不支持序列并行、上下文并行、采样回放和虚拟提示词。投影形状变化可能影响 BF16 舍入。多数位置都有标签时，使用默认损失可以省去筛选开销。

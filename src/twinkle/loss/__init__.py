@@ -4,7 +4,7 @@ from .channel import ChannelLoss
 from .chunked_cross_entropy import ChunkedCrossEntropyLoss
 from .chunked_linear_cross_entropy import ChunkedLinearCrossEntropyLoss
 from .clip_cov import ClipCovLoss
-from .cross_entropy import CrossEntropyLoss
+from .cross_entropy import CrossEntropyLoss, SelectiveCrossEntropyLoss
 from .dpo import CPOLoss, DPOLoss, KTOLoss, ORPOLoss, SimPOLoss
 from .dppo import DPPOKLLoss, DPPOTVLoss
 from .dro import DROLoss
@@ -31,6 +31,7 @@ torch_loss_mapping = {
     'chunked_cross_entropy': ChunkedCrossEntropyLoss,
     'chunked_linear_cross_entropy': ChunkedLinearCrossEntropyLoss,
     'cross_entropy': CrossEntropyLoss,
+    'selective_cross_entropy': SelectiveCrossEntropyLoss,
     'liger_fused_linear_cross_entropy': LigerFusedLinearCrossEntropyLoss,
     'liger_fused_linear_grpo': LigerFusedLinearGRPOLoss,
     # KD losses

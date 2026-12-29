@@ -96,3 +96,14 @@ class CrossEntropyLoss(Loss):
         if self.reduction != 'sum':
             return LossOutput(loss=(per_token * mask).sum() / mask.sum().clamp(min=1), num_tokens=0)
         return LossOutput(loss=(per_token * mask).sum(), num_tokens=mask.sum().clamp(min=1))
+
+
+class SelectiveCrossEntropyLoss(CrossEntropyLoss):
+    """Use the Transformers model's logits_to_keep for loss-only training on partially labelled sequences."""
+
+    use_logits_to_keep = True
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        if self.label_smoothing or self.ignore_index != -100:
+            raise ValueError('Selective cross entropy requires label_smoothing=0 and ignore_index=-100.')
