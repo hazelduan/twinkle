@@ -55,6 +55,29 @@ SFT 和 RL 的训练模型可以更新全部参数，也可以只更新 `q_proj`
 如果采样器已加载冻结的基座并支持 LoRA，每轮采样前只需同步更新后的适配器。
 全参同步需要先还原完整的专家维度，再转换为采样器使用的权重格式。
 
+### FSDPTurbo 量化感知训练
+
+在双卡设备网格上，将下面的 Qwen3.5 MoE 配置传给 `TransformersModel(strategy='native_fsdp', fsdp_config=fsdp_config, ...)`。
+各 worker 需要安装提供[上层框架转换接口](https://gitcode.com/Ascend/FSDPTurbo/blob/2b62bd8fa998eebeb959844d799ce6af13d32917/docs/zh/features/quantization.md)的 FSDPTurbo、torchao 和匹配的 torchao-ascend。接入验证使用 torchao 0.18.0 和 torchao-ascend `fa93488`。
+
+```python
+fsdp_config = {
+    'expert_parallel': {'ep_size': 2, 'expert_compute': 'fsdpturbo'},
+    'quantization_plan': {
+        'converters': ['quantize.linear.w8a16', 'quantize.moe.w8a16'],
+        'quant_apply_modules': ['model.language_model.layers.{*}'],
+        'quant_ignored_modules': ['*.mlp.shared_expert_gate', '*.mlp.gate', '*.linear_attn.*'],
+        'block_size': 32,
+    },
+}
+```
+
+Twinkle 先转换浮点基座，再挂载 PEFT 适配器、切分专家并包装 FSDP2。开启 EP 时，MoE QAT 需要 `expert_compute='fsdpturbo'`。转换后的专家接收本地 token、每个专家的 token 数以及模型激活函数。通信后端可独立选择。不开 EP 时去掉 `expert_parallel`。
+
+每类模块最多选择一个转换器。线性层支持 `quantize.linear.w8a16`、`quantize.linear.w4a16`。拼接专家支持 `quantize.moe.w8a16`、`quantize.moe.w4a16`、`quantize.moe.w4a8`。W8A16 和 W4A16 匹配层前缀，W4A8 匹配 `*.mlp.experts` 等完整路径。`quant_ignored_modules` 用于排除线性层。上游 W8A16 和 W4A8 专家过滤器不读取排除列表，请明确选择需要转换的专家。每个转换器必须至少命中一个模块。
+
+分块大小默认 32，W8A16 也可选 64 或 128。4 位计算依赖昇腾算子。W4A16 需要有梯度的前向和非重入式重计算。考虑到 FSDP2 可能跨层复用 All-Gather 缓冲区，W4A16 每次前向都会重新构造伪量化权重。通信和检查点保留浮点权重，断点恢复需传入相同方案。采样端需要独立配置推理方式。
+
 ## 配合 DeviceMesh 使用
 
 在 `DeviceMesh.from_sizes()` 中设置 `ep_size` 即可激活 EP。框架会在模型初始化时自动调用 `apply_expert_parallel()`。

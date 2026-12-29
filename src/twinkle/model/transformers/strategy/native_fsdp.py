@@ -504,7 +504,6 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
     def reload_to_gpu(self, model, optimizer=None) -> None:
         """Bring back the shard and optimizer state :meth:`offload_to_cpu` moved."""
-        import torch
 
         from twinkle.model.offload import clear_offload_record, move_grads, move_optimizer_state, offload_record
 

@@ -180,3 +180,77 @@ def _check_dispatch(rank, rendezvous):
 @pytest.mark.skipif(importlib.util.find_spec('fsdp_turbo') is None, reason='requires real FSDPTurbo')
 def test_expert_dispatch_and_combine(tmp_path):
     torch.multiprocessing.spawn(_check_dispatch, args=((tmp_path / 'ep').as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize('options,reason', [
+    ({'converters': []}, 'converters'),
+    ({'converters': ['quantize.linear.w4a8']}, 'converter'),
+    ({'converters': ['quantize.linear.w4a16', 'quantize.linear.w8a16']}, 'Only one'),
+    ({'quant_apply_modules': []}, 'quant_apply_modules'),
+    ({'quant_ignored_modules': 'gate'}, 'quant_ignored_modules'),
+    ({'block_size': 64}, 'block_size'),
+    ({'enable_fsdp_low_precision_all_gather': True}, 'Unsupported'),
+    ({'extra_args': {'w4a8_step': 'convert'}}, 'Unsupported'),
+])
+def test_qat_rejects_unsupported_plans(options, reason):
+    from twinkle.model.transformers.fsdpturbo_qat import validate_qat_plan
+
+    plan = {'converters': ['quantize.moe.w4a16'], 'quant_apply_modules': ['layers.{*}'], **options}
+    with pytest.raises(ValueError, match=reason):
+        validate_qat_plan(plan)
+
+
+def test_qat_experts_cannot_silently_use_unquantized_gmm():
+    from twinkle.model.transformers.fsdpturbo_qat import validate_qat_plan
+
+    plan = {'converters': ['quantize.moe.w4a8'], 'quant_apply_modules': ['*.experts']}
+    validate_qat_plan(plan, expert_compute='fsdpturbo')
+    with pytest.raises(ValueError, match='expert_compute'):
+        validate_qat_plan(plan, expert_compute='auto')
+
+
+def test_qat_uses_local_counts_and_model_activation(monkeypatch):
+    from twinkle.kernel.ops.ep.fsdpturbo import FSDPTurboExpertsGmm
+
+    ops = MagicMock()
+    ops.grouped_matmul.side_effect = AssertionError('Unexpected ordinary GMM')
+    monkeypatch.setitem(sys.modules, 'fsdp_turbo.ops.grouped_matmul', ops)
+    module = PackedExperts()
+    module._twinkle_qat_experts = True
+    module._ep_compute = FSDPTurboExpertsGmm('cpu')
+    module._apply_gate = lambda y: y[:, :8].tanh() * y[:, 8:]
+    x = torch.randn(6, 8, requires_grad=True)
+    counts = torch.tensor([3, 0, 2, 1], dtype=torch.int32)
+
+    def quantized(tokens, sizes, *, activation_fn):
+        assert sizes.dtype == torch.int64
+        torch.testing.assert_close(sizes, counts.long())
+        return activation_fn(torch.cat([tokens, tokens], -1))
+
+    module.experts_forward = quantized
+    result = ep_forward(module, x, counts, 4)
+    torch.testing.assert_close(result, x.tanh() * x)
+    result.sum().backward()
+    assert x.grad is not None and x.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize('has_forward,expected', [(False, 'experts_forward'), (True, 'matched no modules')])
+def test_qat_checks_each_converter(monkeypatch, has_forward, expected):
+    from twinkle.model.transformers.fsdpturbo_qat import apply_fsdpturbo_qat
+
+    class Converted(PackedExperts):
+        if has_forward:
+            def experts_forward(self):
+                pass
+
+    model = nn.Module()
+    model.experts = PackedExperts()
+    config = MagicMock()
+    quant = MagicMock()
+    quant.build_model_converter.return_value.convert.side_effect = lambda m: setattr(m.experts, '__class__', Converted)
+    monkeypatch.setitem(sys.modules, 'fsdp_turbo.fsdp_turbo_config', config)
+    monkeypatch.setitem(sys.modules, 'fsdp_turbo.quantization', quant)
+    plan = {'converters': ['quantize.moe.w8a16', 'quantize.linear.w8a16'], 'quant_apply_modules': ['*.layers.{*}']}
+    with pytest.raises(ValueError if has_forward else RuntimeError, match=expected):
+        apply_fsdpturbo_qat(model, plan)
+    assert config.QuantizeConfig.call_args.kwargs['enable_fsdp_low_precision_all_gather'] is False

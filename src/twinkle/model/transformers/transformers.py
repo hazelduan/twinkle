@@ -5,12 +5,11 @@ import numpy as np
 import os
 import random
 import re
-import time
 import torch
 import torch.distributed as dist
 import transformers
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from peft import PeftConfig, PeftModel, get_peft_model
 from peft.utils import load_peft_weights
 from safetensors.torch import save_file
@@ -525,6 +524,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # reach into ``model.model`` only touches the proxy stub and silently no-ops.
         if gradient_checkpointing:
             gc_kwargs = gradient_checkpointing_kwargs
+            if self._qat_plan and any(c.endswith('.w4a16') for c in self._qat_plan['converters']):
+                if (gc_kwargs or {}).get('use_reentrant'):
+                    raise ValueError('W4A16 QAT requires non-reentrant gradient checkpointing.')
+                gc_kwargs = {**(gc_kwargs or {}), 'use_reentrant': False}
             if not gc_kwargs or 'use_reentrant' not in gc_kwargs:
                 # Match v4's trainer default: plain DDP needs non-reentrant checkpointing (reentrant + DDP marks
                 # a variable ready twice); FSDP, deepspeed and single-process runs keep the transformers default.
@@ -556,6 +559,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._ensure_input_embedding_vocab()
         if init_strategy is not None:
             self._apply_init_strategy(init_strategy)
+        if self._qat_plan is not None:
+            from .fsdpturbo_qat import apply_fsdpturbo_qat
+            apply_fsdpturbo_qat(self.model, self._qat_plan)
         self.sp_strategy = None
         self._model_wrapped = False
         self._model_prepared = False
@@ -749,6 +755,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 f'{self.device_mesh.pp_world_size}): its strategies wire dp/fsdp/tp/cp/sp only, and transformers '
                 '5.x ships pp_plan as a declaration layer with no training scheduler. Run pp>1 with '
                 '--backend megatron.')
+        self._qat_plan = self._fsdp_config.pop('quantization_plan', None)
         self._expert_parallel_config = self._fsdp_config.pop('expert_parallel', None)
         cfg = None
         if self._expert_parallel_config:
@@ -764,6 +771,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     raise ValueError('FSDPTurbo ep_size and ep_fsdp_size must match the worker mesh.')
         self._enable_expert_parallel = self._should_enable_expert_parallel(self._expert_parallel_config,
                                                                            self.device_mesh)
+        if self._qat_plan is not None:
+            from .fsdpturbo_qat import validate_qat_plan
+            if strategy != 'native_fsdp':
+                raise ValueError('FSDPTurbo QAT requires native_fsdp.')
+            compute = (cfg.expert_compute if cfg else 'auto') if self._enable_expert_parallel else None
+            validate_qat_plan(self._qat_plan, expert_compute=compute)
         if cfg and cfg.rank_order == 'contiguous' and (strategy == 'deepspeed' or not self._enable_expert_parallel):
             raise ValueError('Contiguous EP ranks require native FSDP with ep_size > 1.')
         self._expert_parallel_applied = False

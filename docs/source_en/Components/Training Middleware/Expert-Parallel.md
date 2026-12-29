@@ -59,6 +59,29 @@ Give the teacher, reference, critic and reward models their own layouts. When th
 frozen base and supports LoRA, send the updated adapters on each rollout. When publishing full
 weights, include the complete expert axis before converting to the sampler's checkpoint format.
 
+### FSDPTurbo quantization-aware training
+
+Pass this Qwen3.5 MoE example to `TransformersModel(strategy='native_fsdp', fsdp_config=fsdp_config, ...)` on a two-rank mesh.
+Install FSDPTurbo with the [external converter API](https://gitcode.com/Ascend/FSDPTurbo/blob/2b62bd8fa998eebeb959844d799ce6af13d32917/docs/zh/features/quantization.md), torchao and matching torchao-ascend on the workers. The tested integration uses torchao 0.18.0 and torchao-ascend `fa93488`.
+
+```python
+fsdp_config = {
+    'expert_parallel': {'ep_size': 2, 'expert_compute': 'fsdpturbo'},
+    'quantization_plan': {
+        'converters': ['quantize.linear.w8a16', 'quantize.moe.w8a16'],
+        'quant_apply_modules': ['model.language_model.layers.{*}'],
+        'quant_ignored_modules': ['*.mlp.shared_expert_gate', '*.mlp.gate', '*.linear_attn.*'],
+        'block_size': 32,
+    },
+}
+```
+
+Twinkle converts the floating-point base before attaching PEFT adapters, partitioning experts or wrapping FSDP2. With EP, use `expert_compute='fsdpturbo'` for MoE QAT. The converted module receives local tokens, per-expert counts and the model activation. Token transport remains independent. Without EP, omit `expert_parallel`.
+
+Choose at most one converter per type. Use `quantize.linear.w8a16` or `quantize.linear.w4a16` for Linear and `quantize.moe.w8a16`, `quantize.moe.w4a16` or `quantize.moe.w4a8` for packed experts. Specify layer prefixes for W8A16 and W4A16. W4A8 matches full paths such as `*.mlp.experts`. Use `quant_ignored_modules` for Linear exclusions. Select the desired experts explicitly, since upstream W8A16 and W4A8 expert filters do not consume the exclusion list. Each converter must match at least one module.
+
+The default block size is 32. W8A16 also accepts 64 and 128. The 4-bit kernels require Ascend. W4A16 needs gradients and non-reentrant checkpointing. Its weights are rebuilt on each forward because FSDP2 may reuse all-gather storage across layers. Communication and checkpoints retain floating-point weights. Resume with the same plan. The sampler needs its own inference settings.
+
 ## Use with DeviceMesh
 
 Setting `ep_size` in `DeviceMesh.from_sizes()` activates EP. The framework calls `apply_expert_parallel()` automatically at model initialization.

@@ -57,11 +57,18 @@ class FSDPTurboExpertsGmm(EpExpertsGmm):
         if num_global_sum_tokens_per_local_expert.numel() != experts_per_rank or gate_up.size(0) != experts_per_rank:
             raise ValueError('FSDPTurbo expert count does not match the local shard.')
         counts = num_global_sum_tokens_per_local_expert.to(device=permuted_tokens.device, dtype=torch.int64)
-        projected = self.grouped_matmul(permuted_tokens.to(gate_up.dtype), counts, gate_up)
-        apply_gate = getattr(experts_mod, '_apply_gate', None)
-        if apply_gate is None:
+
+        def activate(projected):
+            apply_gate = getattr(experts_mod, '_apply_gate', None)
+            if apply_gate is not None:
+                return apply_gate(projected)
             gate, up = projected.chunk(2, -1)
-            activated = experts_mod.act_fn(gate) * up
+            return experts_mod.act_fn(gate) * up
+
+        tokens = permuted_tokens.to(gate_up.dtype)
+        if getattr(experts_mod, '_twinkle_qat_experts', False):
+            output = experts_mod.experts_forward(tokens, counts, activation_fn=activate)
         else:
-            activated = apply_gate(projected)
-        return self.grouped_matmul(activated, counts, down).to(permuted_tokens.dtype)
+            projected = self.grouped_matmul(tokens, counts, gate_up)
+            output = self.grouped_matmul(activate(projected), counts, down)
+        return output.to(permuted_tokens.dtype)
