@@ -134,6 +134,7 @@ def pad_sequence_to_length(
 
 
 _CHUNKED_SELECTIVE_LOG_SOFTMAX = None
+_SELECTIVE_LOG_SOFTMAX_CHUNK_BYTES = 64 << 20
 
 
 @functools.lru_cache(maxsize=1)
@@ -177,51 +178,51 @@ def _chunked_selective_log_softmax_function():
     import torch
 
     class ChunkedSelectiveLogSoftmax(torch.autograd.Function):
-        """One chunk of ``selective_log_softmax`` that recomputes in backward.
-
-        Only the original-dtype chunk and labels are saved, so no full-vocab FP32 copy stays
-        resident until backward.
-        """
+        """Recompute softmax by row blocks, saving only the original logits and labels."""
 
         @staticmethod
-        def forward(ctx, logits, labels, compute_dtype, return_entropy):
-            chunk = logits.to(compute_dtype)
-            logsumexp = torch.logsumexp(chunk, dim=-1)
-            selected = torch.gather(chunk, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-            logps = selected - logsumexp
+        def forward(ctx, logits, labels, compute_dtype, return_entropy, chunk_rows):
             ctx.save_for_backward(logits, labels)
             ctx.compute_dtype = compute_dtype
-            ctx.return_entropy = return_entropy
-            if not return_entropy:
-                return logps
-            probabilities = torch.softmax(chunk, dim=-1)
-            return logps, logsumexp - (probabilities * chunk).sum(dim=-1)
+            ctx.chunk_rows = chunk_rows
+            logps = logits.new_empty(labels.shape, dtype=compute_dtype)
+            if return_entropy:
+                entropy = torch.empty_like(logps)
+            for start in range(0, logits.shape[0], chunk_rows):
+                rows = slice(start, start + chunk_rows)
+                chunk = logits[rows].to(compute_dtype)
+                logsumexp = torch.logsumexp(chunk, dim=-1)
+                selected = torch.gather(chunk, dim=-1, index=labels[rows].unsqueeze(-1)).squeeze(-1)
+                logps[rows] = selected - logsumexp
+                if return_entropy:
+                    entropy[rows] = logsumexp - (torch.softmax(chunk, dim=-1) * chunk).sum(dim=-1)
+            return (logps, entropy) if return_entropy else logps
 
         @staticmethod
-        def backward(ctx, *grad_outputs):
+        def backward(ctx, grad_logps, grad_entropy=None):
             logits, labels = ctx.saved_tensors
-            compute_dtype = ctx.compute_dtype
-            chunk = logits.to(compute_dtype)
-            probabilities = torch.softmax(chunk, dim=-1)
-            grad_logits = torch.zeros_like(chunk)
-
-            grad_logps = grad_outputs[0]
-            if grad_logps is not None:
-                grad_logps = grad_logps.to(compute_dtype).unsqueeze(-1)
-                # d/dz (z[label] - logsumexp(z)) = onehot(label) - softmax(z)
-                grad_logits.scatter_add_(dim=-1, index=labels.unsqueeze(-1), src=grad_logps)
-                grad_logits.sub_(probabilities * grad_logps)
-
-            if ctx.return_entropy:
-                grad_entropy = grad_outputs[1]
+            # Slicing before apply creates a full-size SliceBackward gradient per chunk.
+            # Each row belongs to exactly one chunk, so write it directly into the result.
+            single_block = 0 < logits.shape[0] <= ctx.chunk_rows
+            grad_logits = None if single_block else torch.empty_like(logits)
+            upstream = grad_logps.to(ctx.compute_dtype).unsqueeze(-1)
+            negative = -upstream
+            for start in range(0, logits.shape[0], ctx.chunk_rows):
+                rows = slice(start, start + ctx.chunk_rows)
+                chunk = logits[rows].to(ctx.compute_dtype)
+                probabilities = torch.softmax(chunk, dim=-1)
+                grad = probabilities * negative[rows]
+                grad.scatter_add_(dim=-1, index=labels[rows].unsqueeze(-1), src=upstream[rows])
                 if grad_entropy is not None:
-                    grad_entropy = grad_entropy.to(compute_dtype).unsqueeze(-1)
-                    # H(z) = logsumexp(z) - sum(softmax(z) * z)
-                    # dH/dz = softmax(z) * (E_p[z] - z)
+                    # dH/dz = softmax(z) * (E_p[z] - z).
+                    scale = grad_entropy[rows].to(ctx.compute_dtype).unsqueeze(-1)
                     expected = (probabilities * chunk).sum(dim=-1, keepdim=True)
-                    grad_logits.add_(probabilities * (grad_entropy * (expected - chunk)))
-
-            return grad_logits.to(logits.dtype), None, None, None
+                    grad.add_(probabilities * (scale * (expected - chunk)))
+                if single_block:
+                    grad_logits = grad.to(logits.dtype)
+                else:
+                    grad_logits[rows] = grad
+            return grad_logits, None, None, None, None
 
     _CHUNKED_SELECTIVE_LOG_SOFTMAX = ChunkedSelectiveLogSoftmax
     return _CHUNKED_SELECTIVE_LOG_SOFTMAX
@@ -327,6 +328,8 @@ def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_par
             return -losses.reshape(index.shape)
     flat_logits = logits.reshape(-1, vocab_size)
     flat_index = index.reshape(-1)
+    if flat_logits.shape[0] != flat_index.numel():
+        raise ValueError('selective_log_softmax requires one index per row of logits.')
     if (not return_entropy and flat_logits.device.type == 'npu' and flat_logits.dtype == torch.float32
             and flat_logits.numel() <= 2_147_483_647):
         # Ascend's fused CE op replaces the log-softmax + gather round trip for FP32 logps.
@@ -335,30 +338,14 @@ def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_par
             return fused_logps.reshape(index.shape)
     compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
     element_size = torch.empty((), dtype=compute_dtype).element_size()
-    temporary_bytes = 32 << 20 if return_entropy else 64 << 20
+    temporary_bytes = _SELECTIVE_LOG_SOFTMAX_CHUNK_BYTES // (2 if return_entropy else 1)
     chunk_rows = max(1, temporary_bytes // (vocab_size * element_size))
     chunk_function = _chunked_selective_log_softmax_function()
 
-    logps = []
-    entropies = []
-    for start in range(0, flat_logits.shape[0], chunk_rows):
-        stop = min(start + chunk_rows, flat_logits.shape[0])
-        result = chunk_function.apply(
-            flat_logits[start:stop],
-            flat_index[start:stop],
-            compute_dtype,
-            return_entropy,
-        )
-        if return_entropy:
-            chunk_logps, chunk_entropies = result
-            logps.append(chunk_logps)
-            entropies.append(chunk_entropies)
-        else:
-            logps.append(result)
-    per_token_logps = torch.cat(logps).reshape(index.shape)
+    result = chunk_function.apply(flat_logits, flat_index, compute_dtype, return_entropy, chunk_rows)
     if return_entropy:
-        return per_token_logps, torch.cat(entropies).reshape(index.shape)
-    return per_token_logps
+        return result[0].reshape(index.shape), result[1].reshape(index.shape)
+    return result.reshape(index.shape)
 
 
 def token_logps_from_logits(logits: 'torch.Tensor',

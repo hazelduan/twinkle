@@ -153,6 +153,45 @@ class TestPadSequenceToLength:
 
 
 class TestSelectiveLogSoftmax:
+    @pytest.mark.parametrize('return_entropy', [False, True])
+    def test_multi_chunk_backward_uses_one_logits_gradient(self, monkeypatch, return_entropy):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class CountBackwardOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.slices = 0
+                self.blocks = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.slice_backward.default:
+                    self.slices += 1
+                if func == torch.ops.aten._softmax.default:
+                    self.blocks.append(args[0].shape[0])
+                return func(*args, **(kwargs or {}))
+
+        # Force two full blocks plus a tail without allocating a production-size vocabulary.
+        monkeypatch.setattr(torch_utils, '_SELECTIVE_LOG_SOFTMAX_CHUNK_BYTES', 3 * 17 * 4 * (2 if return_entropy else 1))
+        logits = torch.randn(7, 34, requires_grad=True)[:, ::2]
+        labels = torch.arange(7)
+        result = selective_log_softmax(logits, labels, return_entropy=return_entropy, vocab_parallel=False)
+        outputs = result if return_entropy else (result,)
+        logp = logits.log_softmax(-1)
+        expected = (logp.gather(-1, labels[:, None]).squeeze(-1),)
+        if return_entropy:
+            expected += (-(logp.exp() * logp).sum(-1),)
+        torch.testing.assert_close(outputs, expected)
+        grads = tuple(torch.randn_like(x) for x in outputs)
+        with CountBackwardOps() as ops:
+            actual, = torch.autograd.grad(outputs, logits, grads)
+        reference, = torch.autograd.grad(expected, logits, grads)
+        torch.testing.assert_close(actual, reference)
+        assert ops.slices == 0
+        assert sorted(ops.blocks) == [1, 3, 3]
+
+    def test_selective_log_softmax_rejects_extra_indices(self):
+        with pytest.raises(ValueError, match='one index per row'):
+            selective_log_softmax(torch.randn(2, 5), torch.zeros(3, dtype=torch.long), vocab_parallel=False)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason='Flash CE requires CUDA')
     @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
