@@ -116,6 +116,7 @@ def test_receiver_uses_the_platform_ipc_capability(monkeypatch, device_ipc):
         base_sync_done=True, independent=True, use_shm=not device_ipc)
 
 
+@pytest.mark.filterwarnings('error::pytest.PytestUnraisableExceptionWarning')
 def test_direct_shm_fallback_transfers_multiple_buckets_and_publications(monkeypatch):
     """Exercise the NPU fallback wire protocol with real ZMQ/SHM on a CPU runner."""
     from twinkle.sampler.vllm_sampler import vllm_worker_extension as extension

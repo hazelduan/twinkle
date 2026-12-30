@@ -431,6 +431,7 @@ class TwinkleWorkerExtension:
             if opened is None:
                 return
             buffer, shm = opened
+            del opened  # Release the extra tensor reference before closing the shared memory mapping.
 
             if is_driver:
                 socket.send(b'')  # Ready
