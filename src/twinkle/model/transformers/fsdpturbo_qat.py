@@ -39,6 +39,15 @@ def validate_qat_plan(plan: dict[str, Any], *, expert_compute: str | None = None
         raise ValueError('MoE QAT with expert parallelism requires expert_compute=fsdpturbo.')
 
 
+def qat_checkpoint_kwargs(plan: dict[str, Any], kwargs: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Reentrant checkpointing runs the first pass under no_grad, which breaks 4-bit QAT kernels."""
+    if not any(c.endswith(('.w4a16', '.w4a8')) for c in plan['converters']):
+        return kwargs
+    if (kwargs or {}).get('use_reentrant'):
+        raise ValueError('W4A16 and MoE W4A8 QAT require non-reentrant gradient checkpointing.')
+    return {**(kwargs or {}), 'use_reentrant': False}
+
+
 def apply_fsdpturbo_qat(model: nn.Module, plan: dict[str, Any]) -> None:
     """Prepare the base model before PEFT, expert partitioning and optimizer construction."""
     from fsdp_turbo.fsdp_turbo_config import QuantizeConfig

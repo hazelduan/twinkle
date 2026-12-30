@@ -524,10 +524,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # reach into ``model.model`` only touches the proxy stub and silently no-ops.
         if gradient_checkpointing:
             gc_kwargs = gradient_checkpointing_kwargs
-            if self._qat_plan and any(c.endswith('.w4a16') for c in self._qat_plan['converters']):
-                if (gc_kwargs or {}).get('use_reentrant'):
-                    raise ValueError('W4A16 QAT requires non-reentrant gradient checkpointing.')
-                gc_kwargs = {**(gc_kwargs or {}), 'use_reentrant': False}
+            if self._qat_plan:
+                from .fsdpturbo_qat import qat_checkpoint_kwargs
+                gc_kwargs = qat_checkpoint_kwargs(self._qat_plan, gc_kwargs)
             if not gc_kwargs or 'use_reentrant' not in gc_kwargs:
                 # Match v4's trainer default: plain DDP needs non-reentrant checkpointing (reentrant + DDP marks
                 # a variable ready twice); FSDP, deepspeed and single-process runs keep the transformers default.

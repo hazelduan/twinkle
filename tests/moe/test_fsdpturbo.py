@@ -254,3 +254,17 @@ def test_qat_checks_each_converter(monkeypatch, has_forward, expected):
     with pytest.raises(ValueError if has_forward else RuntimeError, match=expected):
         apply_fsdpturbo_qat(model, plan)
     assert config.QuantizeConfig.call_args.kwargs['enable_fsdp_low_precision_all_gather'] is False
+
+
+@pytest.mark.parametrize('converter', ['quantize.linear.w4a16', 'quantize.moe.w4a16', 'quantize.moe.w4a8'])
+def test_qat_checkpointing_keeps_gradients_on_first_forward(converter):
+    from twinkle.model.transformers.fsdpturbo_qat import qat_checkpoint_kwargs
+
+    plan = {'converters': [converter]}
+    assert qat_checkpoint_kwargs(plan, None) == {'use_reentrant': False}
+    kwargs = {'preserve_rng_state': False}
+    assert qat_checkpoint_kwargs(plan, kwargs) == {'preserve_rng_state': False, 'use_reentrant': False}
+    assert 'use_reentrant' not in kwargs
+    with pytest.raises(ValueError, match='non-reentrant'):
+        qat_checkpoint_kwargs(plan, {'use_reentrant': True})
+    assert qat_checkpoint_kwargs({'converters': ['quantize.moe.w8a16']}, None) is None

@@ -80,7 +80,7 @@ Twinkle converts the floating-point base before attaching PEFT adapters, partiti
 
 Choose at most one converter per type. Use `quantize.linear.w8a16` or `quantize.linear.w4a16` for Linear and `quantize.moe.w8a16`, `quantize.moe.w4a16` or `quantize.moe.w4a8` for packed experts. Specify layer prefixes for W8A16 and W4A16. W4A8 matches full paths such as `*.mlp.experts`. Use `quant_ignored_modules` for Linear exclusions. Select the desired experts explicitly, since upstream W8A16 and W4A8 expert filters do not consume the exclusion list. Each converter must match at least one module.
 
-The default block size is 32. W8A16 also accepts 64 and 128. The 4-bit kernels require Ascend. W4A16 needs gradients and non-reentrant checkpointing. Its weights are rebuilt on each forward because FSDP2 may reuse all-gather storage across layers. Communication and checkpoints retain floating-point weights. Resume with the same plan. The sampler needs its own inference settings.
+The default block size is 32. W8A16 also accepts 64 and 128. The 4-bit kernels require Ascend. W4A16 and MoE W4A8 need gradients and non-reentrant checkpointing. The current W4A8 implementation skips weight rescaling under `no_grad` and passes packed UINT8 weights to grouped matmul. Use W8A16 for evaluation and RL scoring. W4A16 weights are rebuilt on each forward because FSDP2 may reuse all-gather storage across layers. Communication and checkpoints retain floating-point weights. Resume with the same plan. The sampler needs its own inference settings.
 
 ## Use with DeviceMesh
 
