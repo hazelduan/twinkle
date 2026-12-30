@@ -221,7 +221,13 @@ class NPU(Platform):
             if current_platform is None:
                 raise NotImplementedError
             # torch_npu can return a native _CUuuid, which RPC queues cannot pickle.
-            return str(current_platform.get_device_uuid(device_id))
+            uuid = str(current_platform.get_device_uuid(device_id))
+            # Multiple Ascend 950 devices can report the same native UUID. Use the device
+            # behind each process's visibility mask so trainer and sampler agree across masks.
+            get_name = getattr(current_platform, 'get_device_name', None)
+            if get_name is not None and get_name(device_id).startswith('Ascend950'):
+                return f'{uuid}:{_resolve_ascend_physical_device_id(device_id)}'
+            return uuid
         except NotImplementedError:
             # Prefer the stable PCIe Bus-Id from npu-smi so both peers compute the same IPC endpoint.
             bus_id = _get_npu_bus_id_from_npu_smi(device_id)

@@ -100,3 +100,30 @@ def test_npu_native_uuid_is_a_serializable_string(monkeypatch):
     assert isinstance(result, str)
     assert result == str(native_uuid)
     assert pickle.loads(pickle.dumps(result)) == result
+
+
+def test_ascend950_shared_uuid_is_disambiguated_across_visibility_masks(monkeypatch):
+    platform = SimpleNamespace(
+        get_device_uuid=lambda _: 'shared-uuid',
+        get_device_name=lambda _: 'Ascend950DT_9581',
+    )
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(current_platform=platform))
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '6,7')
+    first = npu.NPU.get_vllm_device_uuid(0)
+    second = npu.NPU.get_vllm_device_uuid(1)
+    assert first != second
+
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '7')
+    assert npu.NPU.get_vllm_device_uuid(0) == second
+    monkeypatch.delenv('ASCEND_RT_VISIBLE_DEVICES')
+    assert npu.NPU.get_vllm_device_uuid(6) == first
+
+
+def test_other_ascend_devices_keep_native_uuid(monkeypatch):
+    platform = SimpleNamespace(
+        get_device_uuid=lambda _: 'native-uuid',
+        get_device_name=lambda _: 'Ascend910B',
+    )
+    monkeypatch.setitem(sys.modules, 'vllm.platforms', SimpleNamespace(current_platform=platform))
+    monkeypatch.setenv('ASCEND_RT_VISIBLE_DEVICES', '7')
+    assert npu.NPU.get_vllm_device_uuid(0) == 'native-uuid'
